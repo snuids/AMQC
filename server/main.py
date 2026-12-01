@@ -5,6 +5,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from contextlib import contextmanager
 
 import requests
 import json
@@ -19,7 +20,35 @@ app = FastAPI()
 static_dir = "/opt/static" if os.path.exists("/opt/static") else "../"
 app.mount(f"{PREFIX}/AMQC", StaticFiles(directory=static_dir), name="static")
 
-session=None
+# ActiveMQ 6.3.3 enforces strict Jolokia CORS: the request must carry an
+# Origin/Referer listed in conf/jolokia-access.xml. The stock list includes
+# http://localhost:8161 (the broker's own console address).
+JOLOKIA_ORIGIN = "http://localhost:8161"
+
+
+@contextmanager
+def jolokia_session(req: Request):
+    """Open a session scoped to a single request, closed when it ends.
+
+    The session used to be a module-level global reused by every call, and its
+    headers were rewritten with the credentials of the request being served. The
+    handlers are async, so uvicorn runs them from a single event loop, one after
+    the other: the header set by one request was still there for the next one.
+    A request arriving without an Authorization header was therefore forwarded
+    to Jolokia with the token of the previous user, and the broker's cookies were
+    shared the same way. A session per request also releases its sockets when
+    the response is built.
+    """
+    with requests.Session() as session:
+        session.headers.update({
+            "referer": JOLOKIA_ORIGIN,
+            "origin": JOLOKIA_ORIGIN,
+        })
+        auth = req.headers.get("authorization")
+        if auth:
+            session.headers["authorization"] = auth
+        yield session
+
 
 def parse_response(response):
     """Return parsed JSON or a JSONResponse with the upstream HTTP status code."""
@@ -30,29 +59,6 @@ def parse_response(response):
         status_code=response.status_code,
         content={"error": response.text}
     )
-
-
-def get_session(req:Request):
-    global session
-    
-    if session is None:
-        print("Create session")
-        session = requests.Session()
-    
-    # Always update auth headers from the current request
-    auth = req.headers.get("authorization")
-    if auth:
-        # ActiveMQ 6.3.3 enforces strict Jolokia CORS: the request must carry
-        # an Origin/Referer listed in conf/jolokia-access.xml. The stock list
-        # includes http://localhost:8161 (the broker's own console address).
-        session.headers.update({
-            "authorization": auth,
-            "referer": "http://localhost:8161",
-            "origin": "http://localhost:8161",
-        })
-    print(auth)
-    print(session.headers)
-    return session
 
 
 # Reading all attributes of a connection MBean calls getWireFormatInfo(), which
@@ -69,40 +75,40 @@ CONNECTION_ATTRIBUTES = [
 
 def read_connection_view(req:Request, view_type):
     """Read a connection view, working around the ActiveMQ wildcard NPE."""
-    s = get_session(req)
     mbean = (
         "org.apache.activemq:type=Broker,brokerName=localhost,"
         "connector=clientConnectors,connectorName=*,"
         f"connectionViewType={view_type},connectionName=*"
     )
-    response = s.get(f"http://localhost:8161/api/jolokia/read/{mbean}")
-    result = parse_response(response)
+    with jolokia_session(req) as s:
+        response = s.get(f"http://localhost:8161/api/jolokia/read/{mbean}")
+        result = parse_response(response)
 
-    if not isinstance(result, JSONResponse) and result.get("status", 200) < 400:
-        return result
+        if not isinstance(result, JSONResponse) and result.get("status", 200) < 400:
+            return result
 
-    error_type = result.get("error_type", "") if isinstance(result, dict) else ""
-    if error_type not in (
-        "java.lang.NullPointerException",
-        "javax.management.InstanceNotFoundException",
-    ):
-        return result
+        error_type = result.get("error_type", "") if isinstance(result, dict) else ""
+        if error_type not in (
+            "java.lang.NullPointerException",
+            "javax.management.InstanceNotFoundException",
+        ):
+            return result
 
-    # Find the individual connection MBeans, then read each one with the
-    # attribute list that excludes the broken WireFormatInfo getter.
-    search_response = s.get(f"http://localhost:8161/api/jolokia/search/{mbean}")
-    search_result = parse_response(search_response)
-    names = search_result.get("value", []) if isinstance(search_result, dict) else []
+        # Find the individual connection MBeans, then read each one with the
+        # attribute list that excludes the broken WireFormatInfo getter.
+        search_response = s.get(f"http://localhost:8161/api/jolokia/search/{mbean}")
+        search_result = parse_response(search_response)
+        names = search_result.get("value", []) if isinstance(search_result, dict) else []
 
-    connections = {}
-    for name in names:
-        response = s.post(
-            "http://localhost:8161/api/jolokia",
-            json={"type": "read", "mbean": name, "attribute": CONNECTION_ATTRIBUTES},
-        )
-        connection = parse_response(response)
-        if isinstance(connection, dict) and connection.get("status") == 200:
-            connections[name] = connection.get("value", {})
+        connections = {}
+        for name in names:
+            response = s.post(
+                "http://localhost:8161/api/jolokia",
+                json={"type": "read", "mbean": name, "attribute": CONNECTION_ATTRIBUTES},
+            )
+            connection = parse_response(response)
+            if isinstance(connection, dict) and connection.get("status") == 200:
+                connections[name] = connection.get("value", {})
 
     return {
         "request": {"mbean": mbean, "type": "read"},
@@ -114,18 +120,10 @@ def read_connection_view(req:Request, view_type):
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost")
 async def req1(request:Request ):
-    print(">>>> 1")
     url="http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost"
-    response = get_session(request).get(url)
-    print("<<<< 1")
-    res= parse_response(response)
-    if isinstance(res, JSONResponse):
-        print(f"Non-JSON response: HTTP {response.status_code}")
-    else:
-        print(res)
-    
-    print("<<<< 1a")
-    return res
+    with jolokia_session(request) as s:
+        response = s.get(url)
+        return parse_response(response)
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,connector=clientConnectors,connectorName=*,connectionViewType=clientId,connectionName=*")
 async def req2(request:Request ):
@@ -137,18 +135,15 @@ async def req3(request:Request ):
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Queue,destinationName=*")
 async def req4(request:Request ):
-    response = get_session(request).get("http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Queue,destinationName=*")
-    return parse_response(response)
+    with jolokia_session(request) as s:
+        response = s.get("http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Queue,destinationName=*")
+        return parse_response(response)
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Topic,destinationName=*")
 async def req5(request:Request ):
-    #auth = request.headers.get("authorization")
-    #headers = {"authorization": auth, "referer": "http://localhost"}
-    response = get_session(request).get("http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Topic,destinationName=*")
-    print(response.text)
-    print("http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Topic,destinationName=*")
-    print(request.headers)
-    return parse_response(response)
+    with jolokia_session(request) as s:
+        response = s.get("http://localhost:8161/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Topic,destinationName=*")
+        return parse_response(response)
 
 
 @app.post(f"{PREFIX}/api/jolokia")
@@ -161,14 +156,9 @@ async def jolpost(request:Request ):
     if body.get("type") == "exec" and body.get("operation") == "purge":
         body["operation"] = "purge()"
 
-    auth = request.headers.get("authorization")
-    headers = {
-        "authorization": auth,
-        "referer": "http://localhost:8161",
-        "origin": "http://localhost:8161",
-    }
-    response = get_session(request).post("http://localhost:8161/api/jolokia", headers=headers, data=json.dumps(body))
-    result = parse_response(response)
+    with jolokia_session(request) as s:
+        response = s.post("http://localhost:8161/api/jolokia", data=json.dumps(body))
+        result = parse_response(response)
 
     # A connection with no consumers has no consumer MBeans. Treat that as an
     # empty destination list instead of surfacing a 404 in the details pane.
@@ -189,12 +179,6 @@ async def jolpost(request:Request ):
 async def jolmessage(request:Request, target, type, Origin, ID ):
     body = await request.body()
     url = f"http://localhost:8161/api/message/{target}?type={type}&Origin={Origin}&ID={ID}"
-    auth = request.headers.get("authorization")
-    headers = {
-        "authorization": auth,
-        "referer": "http://localhost:8161",
-        "origin": "http://localhost:8161",
-    }
-    response = get_session(request).post(url, headers=headers, data=body.decode("utf-8"))
-    print(response.text)
-    return {"result": response.text}
+    with jolokia_session(request) as s:
+        response = s.post(url, data=body.decode("utf-8"))
+        return {"result": response.text}
