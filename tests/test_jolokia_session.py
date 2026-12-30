@@ -96,11 +96,42 @@ def test_post_forwards_authorization_and_cors(client):
     assert r.json()["value"]["auth"] == "Basic bbb"
 
 
-def test_no_authorization_header_means_no_authorization_sent(client):
-    client.get("/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost")
+@pytest.mark.parametrize("headers", [
+    {},
+    {"authorization": ""},
+    {"authorization": "Basic "},
+    {"authorization": "Bearer not-basic"},
+])
+def test_missing_or_invalid_authorization_is_rejected_locally(client, headers):
+    r = client.get(
+        "/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost",
+        headers=headers,
+    )
+    assert r.status_code == 401
+    assert StubJolokia.seen == [], "the request must not reach Jolokia"
+
+
+def test_post_without_authorization_is_rejected_locally(client):
+    r = client.post(
+        "/api/jolokia",
+        json={"type": "read", "mbean": "org.apache.activemq:type=Broker,brokerName=localhost"},
+    )
+    assert r.status_code == 401
+    assert StubJolokia.seen == []
+
+
+def test_message_endpoint_requires_authorization(client):
+    url = "/api/message/queue?type=queue&Origin=test&ID=1"
+    r = client.post(url, content="hello")
+    assert r.status_code == 401
+    assert StubJolokia.seen == []
+
+    r = client.post(url, content="hello", headers={"authorization": "Basic bmsg"})
+    assert r.status_code == 200
     auth, referer, origin = StubJolokia.seen[-1]
-    assert auth is None
+    assert auth == "Basic bmsg"
     assert referer == "http://localhost:8161"
+    assert origin == "http://localhost:8161"
 
 
 def test_sessions_are_distinct_and_closed(stub):
