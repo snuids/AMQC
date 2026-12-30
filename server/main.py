@@ -1,4 +1,4 @@
-#v6.2.0
+#v6.3.4
 from fastapi import FastAPI
 
 from fastapi.staticfiles import StaticFiles
