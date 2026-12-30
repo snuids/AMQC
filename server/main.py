@@ -2,7 +2,7 @@
 from fastapi import FastAPI
 
 from fastapi.staticfiles import StaticFiles
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from contextlib import contextmanager
@@ -26,6 +26,31 @@ app.mount(f"{PREFIX}/AMQC", StaticFiles(directory=static_dir), name="static")
 JOLOKIA_ORIGIN = "http://localhost:8161"
 
 
+def basic_authorization(req: Request):
+    """Return the request's Basic credentials, or None when they are missing."""
+    auth = (req.headers.get("authorization") or "").strip()
+    if not auth.lower().startswith("basic ") or not auth[6:].strip():
+        return None
+    return auth
+
+
+@app.middleware("http")
+async def require_api_authorization(request: Request, call_next):
+    """Refuse broker API calls that do not carry explicit Basic credentials.
+
+    The broker behind the proxy already rejects anonymous calls, but the proxy
+    must not rely on it: a missing header used to inherit the previous caller's
+    credentials from the shared session. Keep the refusal local so no request
+    reaches Jolokia without credentials.
+    """
+    if request.url.path.startswith(f"{PREFIX}/api/") and basic_authorization(request) is None:
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Authorization header required"},
+        )
+    return await call_next(request)
+
+
 @contextmanager
 def jolokia_session(req: Request):
     """Open a session scoped to a single request, closed when it ends.
@@ -39,14 +64,15 @@ def jolokia_session(req: Request):
     shared the same way. A session per request also releases its sockets when
     the response is built.
     """
+    auth = basic_authorization(req)
+    if auth is None:
+        raise HTTPException(status_code=401, detail="Authorization header required")
     with requests.Session() as session:
         session.headers.update({
             "referer": JOLOKIA_ORIGIN,
             "origin": JOLOKIA_ORIGIN,
+            "authorization": auth,
         })
-        auth = req.headers.get("authorization")
-        if auth:
-            session.headers["authorization"] = auth
         yield session
 
 
