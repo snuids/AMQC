@@ -43,9 +43,17 @@ RUN /opt/artemis/bin/artemis create \
     rm -f /tmp/configure-artemis.py && \
     chown -R artemis:artemis /var/lib/artemis /opt/artemis
 
-# Static AMQC frontend from this checkout.
+# Static AMQC frontend from this checkout. Copy each top-level directory to
+# its own destination so the layout expected by index.html is preserved
+# (/AMQC/JS/..., /AMQC/CSS/..., /AMQC/bower_dep/..., ...).
 COPY index.html password-encoder.html /opt/static/
-COPY CSS JS Templates Images Medias libs bower_dep /opt/static/
+COPY CSS/ /opt/static/CSS/
+COPY JS/ /opt/static/JS/
+COPY Templates/ /opt/static/Templates/
+COPY Images/ /opt/static/Images/
+COPY Medias/ /opt/static/Medias/
+COPY libs/ /opt/static/libs/
+COPY bower_dep/ /opt/static/bower_dep/
 
 # Unified AMQC server (Classic + Artemis backends).
 COPY server/main.py server/mainartemis.py server/common.py server/requirements.txt /opt/server/
