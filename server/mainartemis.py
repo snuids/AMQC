@@ -1,6 +1,6 @@
 #v6.2.0-artemis
 """
-Artemis-backed variant of main.py.
+Artemis-backed routes used by the unified server in main.py.
 
 The AMQC frontend (JS/) is hard-coded to talk to an ActiveMQ "Classic" style
 Jolokia API (mbean names like org.apache.activemq:type=Broker,brokerName=...).
@@ -10,12 +10,17 @@ ActiveMQ Artemis management call (org.apache.activemq.artemis:broker=... JMX
 via Jolokia at /console/jolokia), and reshapes the Artemis response back into
 the shape/attribute-names the frontend expects.
 
+The recommended entry point is server/main.py (uvicorn main:app) with
+AMQC_BROKER=auto|classic|artemis. This module is still runnable directly as
+uvicorn mainartemis:app for backwards compatibility.
+
 Config (env vars):
   ARTEMIS_HOST          default "localhost"
   ARTEMIS_HTTP_PORT     default "8161"   (Artemis web console / Jolokia port)
   ARTEMIS_STOMP_PORT    default "61616"  (used only for sending messages)
   ARTEMIS_BROKER_NAME   default "0.0.0.0" (the <name> from broker.xml)
   ARTEMIS_JOLOKIA_PATH  default "/console/jolokia"
+  ARTEMIS_JOLOKIA_ORIGIN default "http://localhost" (CORS Origin/Referer)
   AMQC_PREFIX           same meaning as in main.py
 
 Known limitations (Artemis has no exact equivalent of these Classic features,
@@ -42,12 +47,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import base64
+from contextlib import contextmanager
 import json
 import os
 import re
 import socket
 
 import requests
+
+import common
 
 PREFIX = os.getenv("AMQC_PREFIX", "")
 
@@ -56,6 +64,7 @@ ARTEMIS_HTTP_PORT = os.getenv("ARTEMIS_HTTP_PORT", "8161")
 ARTEMIS_STOMP_PORT = int(os.getenv("ARTEMIS_STOMP_PORT", "61616"))
 ARTEMIS_BROKER_NAME = os.getenv("ARTEMIS_BROKER_NAME", "0.0.0.0")
 ARTEMIS_JOLOKIA_PATH = os.getenv("ARTEMIS_JOLOKIA_PATH", "/console/jolokia")
+ARTEMIS_JOLOKIA_ORIGIN = os.getenv("ARTEMIS_JOLOKIA_ORIGIN", "http://localhost")
 
 ARTEMIS_JOLOKIA_URL = f"http://{ARTEMIS_HOST}:{ARTEMIS_HTTP_PORT}{ARTEMIS_JOLOKIA_PATH}"
 
@@ -65,26 +74,14 @@ app = FastAPI()
 static_dir = "/opt/static" if os.path.exists("/opt/static") else "../"
 app.mount(f"{PREFIX}/AMQC", StaticFiles(directory=static_dir), name="static")
 
-session = None
+common.install_auth_guard(app, PREFIX)
 
 
-def get_session(req: Request):
-    global session
-
-    if session is None:
-        session = requests.Session()
-
-    # Always update auth headers from the current request. Artemis' Jolokia
-    # endpoint enforces CORS and expects an Origin header (see
-    # etc/jolokia-access.xml on the broker).
-    auth = req.headers.get("authorization")
-    if auth:
-        session.headers.update({
-            "authorization": auth,
-            "referer": "http://localhost",
-            "origin": "http://localhost",
-        })
-    return session
+@contextmanager
+def jolokia_session(req: Request):
+    """Open an Artemis-scoped session for one request (see common.py)."""
+    with common.jolokia_session(req, ARTEMIS_JOLOKIA_ORIGIN) as session:
+        yield session
 
 
 def decode_basic_auth(auth_header):
@@ -210,11 +207,78 @@ def transport_connectors_from_acceptors(acceptors_json: str) -> dict:
     return connectors
 
 
+def durable_topic_subscribers(sess):
+    """Build Classic-style durable topic subscriber metadata from Artemis.
+
+    In Artemis a durable subscription is a durable queue bound to a MULTICAST
+    address. Classic exposes online durable subscriptions in
+    DurableTopicSubscribers and offline ones in InactiveDurableTopicSubscribers;
+    the frontend uses these lists to protect topics from bulk deletion.
+    """
+    active = []
+    inactive = []
+    queues = broker_list(sess, "listQueues").get("data", [])
+    for q in queues:
+        if q.get("routingType") != "MULTICAST":
+            continue
+        if str(q.get("durable", "")).lower() != "true":
+            continue
+        topic_name = q.get("address", "")
+        queue_name = q.get("name", "")
+        consumer_count = int(q.get("consumerCount", 0) or 0)
+
+        consumers = []
+        if consumer_count > 0:
+            try:
+                consumers = broker_list(
+                    sess, "listConsumers",
+                    {"field": "queue", "operation": "EQUALS", "value": queue_name},
+                ).get("data", [])
+            except Exception:
+                consumers = []
+
+        if consumers:
+            for c in consumers:
+                client_id = c.get("clientID") or c.get("remoteAddress", "")
+                consumer_id = f"Durable({c.get('id', '')})"
+                active.append({
+                    "objectName": classic_consumer_key(
+                        "Topic", topic_name, client_id.replace(":", "_"), consumer_id,
+                    ),
+                })
+            continue
+
+        client_id, sep, sub_name = queue_name.rpartition(".")
+        if not sep:
+            client_id, sub_name = "", queue_name
+        entry = {
+            "objectName": classic_consumer_key(
+                "Topic", topic_name, client_id.replace(":", "_"),
+                f"Durable({sub_name})",
+            ),
+        }
+        # If Artemis reports consumers but listConsumers returned none, keep the
+        # subscription protected as active rather than treating it as offline.
+        if consumer_count > 0:
+            active.append(entry)
+        else:
+            inactive.append(entry)
+    return active, inactive
+
+
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost")
 async def req1(request: Request):
-    sess = get_session(request)
+    durable_active = None
+    durable_inactive = None
     try:
-        raw = artemis_read(sess, broker_mbean())
+        with jolokia_session(request) as sess:
+            raw = artemis_read(sess, broker_mbean())
+            try:
+                durable_active, durable_inactive = durable_topic_subscribers(sess)
+            except Exception:
+                # Leave the metadata absent so consumers like bulk topic cleanup
+                # fail closed instead of treating every topic as unprotected.
+                durable_active = durable_inactive = None
     except Exception as exc:
         return error_response(exc)
 
@@ -224,6 +288,9 @@ async def req1(request: Request):
     value["TotalDequeueCount"] = raw.get("TotalMessagesAcknowledged", 0)
     value["BrokerVersion"] = raw.get("Version", "")
     value["TransportConnectors"] = transport_connectors_from_acceptors(raw.get("AcceptorsAsJSON"))
+    if durable_active is not None:
+        value["DurableTopicSubscribers"] = durable_active
+        value["InactiveDurableTopicSubscribers"] = durable_inactive
     return {"value": value, "status": 200}
 
 
@@ -269,9 +336,9 @@ def _connections_value(sess, connection_view_type: str):
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,connector=clientConnectors,connectorName=*,connectionViewType=clientId,connectionName=*")
 async def req2(request: Request):
-    sess = get_session(request)
     try:
-        value = _connections_value(sess, "clientId")
+        with jolokia_session(request) as sess:
+            value = _connections_value(sess, "clientId")
     except Exception as exc:
         return error_response(exc)
     return {"value": value, "status": 200}
@@ -279,9 +346,9 @@ async def req2(request: Request):
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,connectionViewType=remoteAddress,connector=clientConnectors,connectorName=*,connectionName=*")
 async def req3(request: Request):
-    sess = get_session(request)
     try:
-        value = _connections_value(sess, "remoteAddress")
+        with jolokia_session(request) as sess:
+            value = _connections_value(sess, "remoteAddress")
     except Exception as exc:
         return error_response(exc)
     return {"value": value, "status": 200}
@@ -293,145 +360,151 @@ async def req3(request: Request):
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Queue,destinationName=*")
 async def req4(request: Request):
-    sess = get_session(request)
     try:
-        result = broker_list(sess, "listQueues", {"field": "routingType", "operation": "EQUALS", "value": "ANYCAST"})
+        with jolokia_session(request) as sess:
+            result = broker_list(sess, "listQueues", {"field": "routingType", "operation": "EQUALS", "value": "ANYCAST"})
+
+            value = {}
+            for q in result.get("data", []):
+                name = q.get("name", "")
+                key = classic_destination_key("Queue", name)
+
+                subscriptions = []
+                if int(q.get("consumerCount", 0) or 0) > 0:
+                    try:
+                        consumers = broker_list(sess, "listConsumers", {"field": "queue", "operation": "EQUALS", "value": name})
+                        for c in consumers.get("data", []):
+                            # STOMP (and other non-JMS) consumers have no clientID;
+                            # fall back to the remote address so the row isn't blank.
+                            # Sanitized the same way as showConnection() expects
+                            # (colons -> underscores) so clicking through matches
+                            # the connection built in _connections_value().
+                            client_id = c.get("clientID") or c.get("remoteAddress", "")
+                            subscriptions.append({
+                                "objectName": classic_consumer_key("Queue", name, client_id.replace(":", "_"), str(c.get("id", ""))),
+                            })
+                    except Exception:
+                        pass
+
+                value[key] = {
+                    **q,
+                    "Name": name,
+                    "QueueSize": int(q.get("messageCount", 0) or 0),
+                    "ConsumerCount": int(q.get("consumerCount", 0) or 0),
+                    "EnqueueCount": int(q.get("messagesAdded", 0) or 0),
+                    "DequeueCount": int(q.get("messagesAcked", 0) or 0),
+                    "ExpiredCount": int(q.get("messagesExpired", 0) or 0),
+                    # Artemis has no separate "dispatched but not yet acked" counter
+                    # like Classic's DispatchCount, so the frontend's Dispatched
+                    # column shows the acked count instead of staying empty.
+                    "DispatchCount": int(q.get("messagesAcked", 0) or 0),
+                    # Artemis has no "blocked send" flag like Classic; messagesKilled
+                    # (poison/undelivered messages) is the closest available signal.
+                    "BlockedSends": int(q.get("messagesKilled", 0) or 0),
+                    # Classic's Queue mbean exposes Subscriptions (active consumers);
+                    # the frontend's Subscribers tab crashes without it - see
+                    # QueuesCtrl.onClickTabDetails().
+                    "Subscriptions": subscriptions,
+                }
+            return {"value": value, "status": 200}
     except Exception as exc:
         return error_response(exc)
-
-    value = {}
-    for q in result.get("data", []):
-        name = q.get("name", "")
-        key = classic_destination_key("Queue", name)
-
-        subscriptions = []
-        if int(q.get("consumerCount", 0) or 0) > 0:
-            try:
-                consumers = broker_list(sess, "listConsumers", {"field": "queue", "operation": "EQUALS", "value": name})
-                for c in consumers.get("data", []):
-                    # STOMP (and other non-JMS) consumers have no clientID;
-                    # fall back to the remote address so the row isn't blank.
-                    # Sanitized the same way as showConnection() expects
-                    # (colons -> underscores) so clicking through matches
-                    # the connection built in _connections_value().
-                    client_id = c.get("clientID") or c.get("remoteAddress", "")
-                    subscriptions.append({
-                        "objectName": classic_consumer_key("Queue", name, client_id.replace(":", "_"), str(c.get("id", ""))),
-                    })
-            except Exception:
-                pass
-
-        value[key] = {
-            **q,
-            "Name": name,
-            "QueueSize": q.get("messageCount", 0),
-            "ConsumerCount": q.get("consumerCount", 0),
-            "EnqueueCount": q.get("messagesAdded", 0),
-            "DequeueCount": q.get("messagesAcked", 0),
-            "ExpiredCount": q.get("messagesExpired", 0),
-            # Artemis has no separate "dispatched but not yet acked" counter
-            # like Classic's DispatchCount, so the frontend's Dispatched
-            # column shows the acked count instead of staying empty.
-            "DispatchCount": q.get("messagesAcked", 0),
-            # Artemis has no "blocked send" flag like Classic; messagesKilled
-            # (poison/undelivered messages) is the closest available signal.
-            "BlockedSends": q.get("messagesKilled", 0),
-            # Classic's Queue mbean exposes Subscriptions (active consumers);
-            # the frontend's Subscribers tab crashes without it - see
-            # QueuesCtrl.onClickTabDetails().
-            "Subscriptions": subscriptions,
-        }
-    return {"value": value, "status": 200}
 
 
 @app.get(f"{PREFIX}/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Topic,destinationName=*")
 async def req5(request: Request):
-    sess = get_session(request)
     try:
-        addresses = broker_list(sess, "listAddresses", {"field": "routingTypes", "operation": "CONTAINS", "value": "MULTICAST"})
+        with jolokia_session(request) as sess:
+            addresses = broker_list(sess, "listAddresses", {"field": "routingTypes", "operation": "CONTAINS", "value": "MULTICAST"})
+
+            value = {}
+            for a in addresses.get("data", []):
+                topic_name = a.get("name", "")
+                # Hide Artemis internal/notification addresses (the Classic
+                # equivalent is ActiveMQ.Advisory.*) from the Topics view.
+                if (str(a.get("internal", "")).lower() == "true"
+                        or topic_name == "activemq.notifications"
+                        or topic_name.startswith("$sys.")):
+                    continue
+                try:
+                    queues = broker_list(sess, "listQueues", {"field": "address", "operation": "EQUALS", "value": topic_name})
+                except Exception:
+                    queues = {"data": []}
+
+                multicast_queues = [q for q in queues.get("data", []) if q.get("routingType") == "MULTICAST"]
+
+                # Artemis address-settings enable both ANYCAST and MULTICAST on
+                # auto-created addresses by default, so a plain queue (e.g. sent to
+                # via the Send tab) ends up "MULTICAST-capable" even though it has no
+                # real pub/sub subscribers. Only list it as a Topic once it actually
+                # has a multicast queue bound to it; a genuinely empty topic has no
+                # ANYCAST queue at all, so it isn't affected by this check.
+                routing_types = json.loads(a.get("routingTypes") or "[]")
+                if "ANYCAST" in routing_types and not multicast_queues:
+                    continue
+
+                subscriptions = []
+                for qinfo in multicast_queues:
+                    queue_name = qinfo.get("name", "")
+                    # Artemis serializes queue booleans as the strings "true"/"false",
+                    # so a plain `if qinfo.get("durable")` is always truthy - compare
+                    # against the string explicitly.
+                    is_durable = str(qinfo.get("durable", "")).lower() == "true"
+
+                    consumers = []
+                    if int(qinfo.get("consumerCount", 0) or 0) > 0:
+                        try:
+                            consumers = broker_list(sess, "listConsumers", {"field": "queue", "operation": "EQUALS", "value": queue_name}).get("data", [])
+                        except Exception:
+                            consumers = []
+
+                    if consumers:
+                        # Live consumer(s): get the real clientId/consumer id from
+                        # listConsumers, same as req4() does for Queues, instead of
+                        # guessing from the queue name (which is often just a random
+                        # UUID with no clientId encoded in it at all for non-durable
+                        # subscriptions).
+                        for c in consumers:
+                            client_id = c.get("clientID") or c.get("remoteAddress", "")
+                            consumer_id = f"Durable({c.get('id', '')})" if is_durable else str(c.get("id", ""))
+                            subscriptions.append({
+                                "objectName": classic_consumer_key("Topic", topic_name, client_id.replace(":", "_"), consumer_id),
+                            })
+                    else:
+                        # No live consumer (e.g. an offline durable subscription) -
+                        # best-effort split of the queue name into a
+                        # (clientId, subscriptionName) pair - see module docstring.
+                        # rpartition (not partition) on the LAST dot: remoteAddress-based
+                        # client IDs (e.g. "127.0.0.1:57000") contain dots themselves, so
+                        # splitting on the first dot would cut the client ID apart.
+                        client_id, sep, sub_name = queue_name.rpartition(".")
+                        if not sep:
+                            client_id, sub_name = "", queue_name
+                        consumer_id = f"Durable({sub_name})" if is_durable else sub_name
+                        subscriptions.append({
+                            # clientId must be sanitized (colons -> underscores) like req4()
+                            # does, so showConnection() in TopicsCtrl.js can match it back
+                            # to the connection's ClientId.
+                            "objectName": classic_consumer_key("Topic", topic_name, client_id.replace(":", "_"), consumer_id),
+                        })
+
+                key = classic_destination_key("Topic", topic_name)
+                value[key] = {
+                    **a,
+                    "Name": topic_name,
+                    "QueueSize": 0,
+                    "ConsumerCount": int(a.get("queueCount", 0) or 0),
+                    "EnqueueCount": 0,
+                    "DequeueCount": int(a.get("routedMessageCount", 0) or 0),
+                    # Artemis has no "blocked send" flag like Classic; unroutedMessageCount
+                    # (messages that had no matching queue to route to) is the closest signal.
+                    "BlockedSends": int(a.get("unroutedMessageCount", 0) or 0),
+                    "messagesExpired": sum(int(q.get("messagesExpired", 0) or 0) for q in multicast_queues),
+                    "Subscriptions": subscriptions,
+                }
+            return {"value": value, "status": 200}
     except Exception as exc:
         return error_response(exc)
-
-    value = {}
-    for a in addresses.get("data", []):
-        topic_name = a.get("name", "")
-        try:
-            queues = broker_list(sess, "listQueues", {"field": "address", "operation": "EQUALS", "value": topic_name})
-        except Exception:
-            queues = {"data": []}
-
-        multicast_queues = [q for q in queues.get("data", []) if q.get("routingType") == "MULTICAST"]
-
-        # Artemis address-settings enable both ANYCAST and MULTICAST on
-        # auto-created addresses by default, so a plain queue (e.g. sent to
-        # via the Send tab) ends up "MULTICAST-capable" even though it has no
-        # real pub/sub subscribers. Only list it as a Topic once it actually
-        # has a multicast queue bound to it; a genuinely empty topic has no
-        # ANYCAST queue at all, so it isn't affected by this check.
-        routing_types = json.loads(a.get("routingTypes") or "[]")
-        if "ANYCAST" in routing_types and not multicast_queues:
-            continue
-
-        subscriptions = []
-        for qinfo in multicast_queues:
-            queue_name = qinfo.get("name", "")
-            # Artemis serializes queue booleans as the strings "true"/"false",
-            # so a plain `if qinfo.get("durable")` is always truthy - compare
-            # against the string explicitly.
-            is_durable = str(qinfo.get("durable", "")).lower() == "true"
-
-            consumers = []
-            if int(qinfo.get("consumerCount", 0) or 0) > 0:
-                try:
-                    consumers = broker_list(sess, "listConsumers", {"field": "queue", "operation": "EQUALS", "value": queue_name}).get("data", [])
-                except Exception:
-                    consumers = []
-
-            if consumers:
-                # Live consumer(s): get the real clientId/consumer id from
-                # listConsumers, same as req4() does for Queues, instead of
-                # guessing from the queue name (which is often just a random
-                # UUID with no clientId encoded in it at all for non-durable
-                # subscriptions).
-                for c in consumers:
-                    client_id = c.get("clientID") or c.get("remoteAddress", "")
-                    consumer_id = f"Durable({c.get('id', '')})" if is_durable else str(c.get("id", ""))
-                    subscriptions.append({
-                        "objectName": classic_consumer_key("Topic", topic_name, client_id.replace(":", "_"), consumer_id),
-                    })
-            else:
-                # No live consumer (e.g. an offline durable subscription) -
-                # best-effort split of the queue name into a
-                # (clientId, subscriptionName) pair - see module docstring.
-                # rpartition (not partition) on the LAST dot: remoteAddress-based
-                # client IDs (e.g. "127.0.0.1:57000") contain dots themselves, so
-                # splitting on the first dot would cut the client ID apart.
-                client_id, sep, sub_name = queue_name.rpartition(".")
-                if not sep:
-                    client_id, sub_name = "", queue_name
-                consumer_id = f"Durable({sub_name})" if is_durable else sub_name
-                subscriptions.append({
-                    # clientId must be sanitized (colons -> underscores) like req4()
-                    # does, so showConnection() in TopicsCtrl.js can match it back
-                    # to the connection's ClientId.
-                    "objectName": classic_consumer_key("Topic", topic_name, client_id.replace(":", "_"), consumer_id),
-                })
-
-        key = classic_destination_key("Topic", topic_name)
-        value[key] = {
-            **a,
-            "Name": topic_name,
-            "QueueSize": 0,
-            "ConsumerCount": a.get("queueCount", 0),
-            "EnqueueCount": 0,
-            "DequeueCount": a.get("routedMessageCount", 0),
-            # Artemis has no "blocked send" flag like Classic; unroutedMessageCount
-            # (messages that had no matching queue to route to) is the closest signal.
-            "BlockedSends": a.get("unroutedMessageCount", 0),
-            "messagesExpired": sum(int(q.get("messagesExpired", 0) or 0) for q in multicast_queues),
-            "Subscriptions": subscriptions,
-        }
-    return {"value": value, "status": 200}
 
 
 # ---------------------------------------------------------------------------
@@ -456,157 +529,161 @@ def _resolve_internal_message_id(sess, mbean: str, classic_message_id: str):
 
 @app.post(f"{PREFIX}/api/jolokia")
 async def jolpost(request: Request):
-    sess = get_session(request)
     body = await request.json()
+
+    try:
+        with jolokia_session(request) as sess:
+            return _jolpost_artemis(sess, body)
+    except Exception as exc:
+        return error_response(exc)
+
+
+def _jolpost_artemis(sess, body):
     req_type = body.get("type")
     mbean = body.get("mbean", "")
     props = parse_classic_mbean(mbean)
 
-    try:
-        if req_type == "read" and "endpoint" in props and props["endpoint"] == "Consumer":
-            # getSubscriberDetails() / computeConnectionDetails(): consumer(s)
-            # for a given clientId, optionally narrowed to one destination.
-            client_id = props.get("clientId", "").replace("_", ":")
-            result = broker_list(sess, "listConsumers", {"field": "clientID", "operation": "EQUALS", "value": client_id})
+    if req_type == "read" and "endpoint" in props and props["endpoint"] == "Consumer":
+        # getSubscriberDetails() / computeConnectionDetails(): consumer(s)
+        # for a given clientId, optionally narrowed to one destination.
+        client_id = props.get("clientId", "").replace("_", ":")
+        result = broker_list(sess, "listConsumers", {"field": "clientID", "operation": "EQUALS", "value": client_id})
+        consumers = result.get("data", [])
+        if not consumers:
+            # Non-JMS consumers (STOMP, ...) have no clientID; req4()/
+            # _connections_value() fall back to remoteAddress for those,
+            # so look consumers up the same way here.
+            result = broker_list(sess, "listConsumers", {"field": "remoteAddress", "operation": "EQUALS", "value": client_id})
             consumers = result.get("data", [])
-            if not consumers:
-                # Non-JMS consumers (STOMP, ...) have no clientID; req4()/
-                # _connections_value() fall back to remoteAddress for those,
-                # so look consumers up the same way here.
-                result = broker_list(sess, "listConsumers", {"field": "remoteAddress", "operation": "EQUALS", "value": client_id})
-                consumers = result.get("data", [])
+        destination_name = props.get("destinationName")
+        if destination_name and destination_name != "*":
+            consumers = [c for c in consumers if c.get("queue") == destination_name or c.get("address") == destination_name]
+
+        value = {}
+        for c in consumers:
+            key = classic_consumer_key(
+                props.get("destinationType", "*"), c.get("address", ""), client_id.replace(":", "_"), str(c.get("id", "")),
+            )
+            value[key] = {
+                # For a topic (multicast) consumer, "queue" is the internal
+                # per-subscription queue (a UUID), not the topic name - the
+                # real destination name is always in "address" (for a plain
+                # queue/anycast consumer, "address" equals the queue name).
+                "DestinationName": c.get("address", ""),
+                "Selector": c.get("filter", ""),
+                "EnqueueCounter": c.get("messagesDelivered", 0),
+                "DequeueCounter": c.get("messagesAcknowledged", 0),
+                "DispatchedCounter": c.get("messagesDelivered", 0),
+                "DiscardedCount": 0,
+                "Durable": not c.get("browseOnly", True),
+                "DestinationQueue": c.get("queueType", "").upper() != "MULTICAST",
+                "SlowConsumer": False,
+            }
+        return {"value": value, "status": 200}
+
+    if req_type == "exec":
+        operation = body.get("operation", "")
+        arguments = body.get("arguments", [])
+
+        if operation == "addQueue":
+            name = arguments[0]
+            config = json.dumps({"name": name, "address": name, "routing-type": "ANYCAST", "durable": True})
+            artemis_exec(sess, broker_mbean(), "createQueue(java.lang.String)", [config])
+            return {"value": True, "status": 200}
+
+        if operation == "removeQueue":
+            artemis_exec(sess, broker_mbean(), "destroyQueue(java.lang.String)", [arguments[0]])
+            return {"value": True, "status": 200}
+
+        if operation == "addTopic":
+            artemis_exec(sess, broker_mbean(), "createAddress", [arguments[0], "MULTICAST"])
+            return {"value": True, "status": 200}
+
+        if operation == "removeTopic":
+            artemis_exec(sess, broker_mbean(), "deleteAddress(java.lang.String,boolean)", [arguments[0], True])
+            return {"value": True, "status": 200}
+
+        if operation == "createDurableSubscriber":
+            client_id, sub_name, topic_name, selector = arguments
+            queue_name = f"{client_id}.{sub_name}"
+            config = {
+                "name": queue_name, "address": topic_name, "routing-type": "MULTICAST",
+                "durable": True, "filter-string": selector or "",
+            }
+            artemis_exec(sess, broker_mbean(), "createQueue(java.lang.String)", [json.dumps(config)])
+            return {"value": True, "status": 200}
+
+        if operation == "destroy":
+            # Unsubscribe a durable subscriber: mbean carries the topic
+            # name, clientId and consumerId ("Durable(<subName>)").
+            client_id = props.get("clientId", "")
+            consumer_id = props.get("consumerId", "")
+            match = re.match(r"Durable\((.*)\)", consumer_id)
+            sub_name = match.group(1) if match else consumer_id
+            artemis_exec(sess, broker_mbean(), "destroyQueue(java.lang.String)", [f"{client_id}.{sub_name}"])
+            return {"value": True, "status": 200}
+
+        if operation in ("browse()", "browse"):
             destination_name = props.get("destinationName")
-            if destination_name and destination_name != "*":
-                consumers = [c for c in consumers if c.get("queue") == destination_name or c.get("address") == destination_name]
+            destination_type = props.get("destinationType", "Queue")
+            mbean_q = queue_mbean(destination_name, destination_name, routing_type_for(destination_type).lower())
+            result = artemis_exec(sess, mbean_q, "browse()")
+            # Artemis returns lowercase "text" (and no BodyPreview at all for
+            # non-text bodies); the frontend only understands Classic's
+            # capitalized "Text" / byte-array "BodyPreview", and crashes
+            # (TypeError in bin2String) on the first message missing both.
+            for m in result or []:
+                if "text" in m:
+                    m["Text"] = m["text"]
+                elif "BodyPreview" not in m:
+                    m["BodyPreview"] = []
+            return {"value": result, "status": 200}
 
-            value = {}
-            for c in consumers:
-                key = classic_consumer_key(
-                    props.get("destinationType", "*"), c.get("address", ""), client_id.replace(":", "_"), str(c.get("id", "")),
-                )
-                value[key] = {
-                    # For a topic (multicast) consumer, "queue" is the internal
-                    # per-subscription queue (a UUID), not the topic name - the
-                    # real destination name is always in "address" (for a plain
-                    # queue/anycast consumer, "address" equals the queue name).
-                    "DestinationName": c.get("address", ""),
-                    "Selector": c.get("filter", ""),
-                    "EnqueueCounter": c.get("messagesDelivered", 0),
-                    "DequeueCounter": c.get("messagesAcknowledged", 0),
-                    "DispatchedCounter": c.get("messagesDelivered", 0),
-                    "DiscardedCount": 0,
-                    "Durable": not c.get("browseOnly", True),
-                    "DestinationQueue": c.get("queueType", "").upper() != "MULTICAST",
-                    "SlowConsumer": False,
-                }
-            return {"value": value, "status": 200}
+        if operation == "removeMessage":
+            destination_name = props.get("destinationName")
+            destination_type = props.get("destinationType", "Queue")
+            mbean_q = queue_mbean(destination_name, destination_name, routing_type_for(destination_type).lower())
+            internal_id = _resolve_internal_message_id(sess, mbean_q, arguments[0])
+            result = artemis_exec(sess, mbean_q, "removeMessage(long)", [internal_id])
+            return {"value": result, "status": 200}
 
-        if req_type == "exec":
-            operation = body.get("operation", "")
-            arguments = body.get("arguments", [])
+        if operation in ("purge", "purge()"):
+            # Classic's DestinationViewMBean.purge(); Artemis' QueueControl
+            # equivalent is removeAllMessages() (only ever called for Queues).
+            destination_name = props.get("destinationName")
+            destination_type = props.get("destinationType", "Queue")
+            mbean_q = queue_mbean(destination_name, destination_name, routing_type_for(destination_type).lower())
+            artemis_exec(sess, mbean_q, "removeAllMessages()")
+            return {"value": True, "status": 200}
 
-            if operation == "addQueue":
-                name = arguments[0]
-                config = json.dumps({"name": name, "address": name, "routing-type": "ANYCAST", "durable": True})
-                artemis_exec(sess, broker_mbean(), "createQueue(java.lang.String)", [config])
-                return {"value": True, "status": 200}
+        if operation == "resetStatistics":
+            # Classic's DestinationViewMBean.resetStatistics() resets all
+            # counters in one call; Artemis' QueueControl has one reset op
+            # per counter instead, and only at the queue level - so for a
+            # Topic (address), reset every queue bound to that address.
+            destination_name = props.get("destinationName")
+            destination_type = props.get("destinationType", "Queue")
+            routing_type = routing_type_for(destination_type).lower()
 
-            if operation == "removeQueue":
-                artemis_exec(sess, broker_mbean(), "destroyQueue(java.lang.String)", [arguments[0]])
-                return {"value": True, "status": 200}
+            if destination_type.lower() == "topic":
+                try:
+                    bound_queues = broker_list(sess, "listQueues", {"field": "address", "operation": "EQUALS", "value": destination_name})
+                    targets = [q.get("name", "") for q in bound_queues.get("data", [])]
+                except Exception:
+                    targets = []
+            else:
+                targets = [destination_name]
 
-            if operation == "addTopic":
-                artemis_exec(sess, broker_mbean(), "createAddress", [arguments[0], "MULTICAST"])
-                return {"value": True, "status": 200}
-
-            if operation == "removeTopic":
-                artemis_exec(sess, broker_mbean(), "deleteAddress(java.lang.String,boolean)", [arguments[0], True])
-                return {"value": True, "status": 200}
-
-            if operation == "createDurableSubscriber":
-                client_id, sub_name, topic_name, selector = arguments
-                queue_name = f"{client_id}.{sub_name}"
-                config = {
-                    "name": queue_name, "address": topic_name, "routing-type": "MULTICAST",
-                    "durable": True, "filter-string": selector or "",
-                }
-                artemis_exec(sess, broker_mbean(), "createQueue(java.lang.String)", [json.dumps(config)])
-                return {"value": True, "status": 200}
-
-            if operation == "destroy":
-                # Unsubscribe a durable subscriber: mbean carries the topic
-                # name, clientId and consumerId ("Durable(<subName>)").
-                client_id = props.get("clientId", "")
-                consumer_id = props.get("consumerId", "")
-                match = re.match(r"Durable\((.*)\)", consumer_id)
-                sub_name = match.group(1) if match else consumer_id
-                artemis_exec(sess, broker_mbean(), "destroyQueue(java.lang.String)", [f"{client_id}.{sub_name}"])
-                return {"value": True, "status": 200}
-
-            if operation in ("browse()", "browse"):
-                destination_name = props.get("destinationName")
-                destination_type = props.get("destinationType", "Queue")
-                mbean_q = queue_mbean(destination_name, destination_name, routing_type_for(destination_type).lower())
-                result = artemis_exec(sess, mbean_q, "browse()")
-                # Artemis returns lowercase "text" (and no BodyPreview at all for
-                # non-text bodies); the frontend only understands Classic's
-                # capitalized "Text" / byte-array "BodyPreview", and crashes
-                # (TypeError in bin2String) on the first message missing both.
-                for m in result or []:
-                    if "text" in m:
-                        m["Text"] = m["text"]
-                    elif "BodyPreview" not in m:
-                        m["BodyPreview"] = []
-                return {"value": result, "status": 200}
-
-            if operation == "removeMessage":
-                destination_name = props.get("destinationName")
-                destination_type = props.get("destinationType", "Queue")
-                mbean_q = queue_mbean(destination_name, destination_name, routing_type_for(destination_type).lower())
-                internal_id = _resolve_internal_message_id(sess, mbean_q, arguments[0])
-                result = artemis_exec(sess, mbean_q, "removeMessage(long)", [internal_id])
-                return {"value": result, "status": 200}
-
-            if operation in ("purge", "purge()"):
-                # Classic's DestinationViewMBean.purge(); Artemis' QueueControl
-                # equivalent is removeAllMessages() (only ever called for Queues).
-                destination_name = props.get("destinationName")
-                destination_type = props.get("destinationType", "Queue")
-                mbean_q = queue_mbean(destination_name, destination_name, routing_type_for(destination_type).lower())
-                artemis_exec(sess, mbean_q, "removeAllMessages()")
-                return {"value": True, "status": 200}
-
-            if operation == "resetStatistics":
-                # Classic's DestinationViewMBean.resetStatistics() resets all
-                # counters in one call; Artemis' QueueControl has one reset op
-                # per counter instead, and only at the queue level - so for a
-                # Topic (address), reset every queue bound to that address.
-                destination_name = props.get("destinationName")
-                destination_type = props.get("destinationType", "Queue")
-                routing_type = routing_type_for(destination_type).lower()
-
-                if destination_type.lower() == "topic":
+            for queue_name in targets:
+                mbean_q = queue_mbean(destination_name, queue_name, routing_type)
+                for reset_op in ("resetMessagesAdded()", "resetMessagesAcknowledged()", "resetMessagesExpired()", "resetMessagesKilled()"):
                     try:
-                        bound_queues = broker_list(sess, "listQueues", {"field": "address", "operation": "EQUALS", "value": destination_name})
-                        targets = [q.get("name", "") for q in bound_queues.get("data", [])]
+                        artemis_exec(sess, mbean_q, reset_op)
                     except Exception:
-                        targets = []
-                else:
-                    targets = [destination_name]
+                        pass
+            return {"value": True, "status": 200}
 
-                for queue_name in targets:
-                    mbean_q = queue_mbean(destination_name, queue_name, routing_type)
-                    for reset_op in ("resetMessagesAdded()", "resetMessagesAcknowledged()", "resetMessagesExpired()", "resetMessagesKilled()"):
-                        try:
-                            artemis_exec(sess, mbean_q, reset_op)
-                        except Exception:
-                            pass
-                return {"value": True, "status": 200}
-
-        return JSONResponse(status_code=501, content={"error": f"Unsupported jolokia request for Artemis: {body}"})
-    except Exception as exc:
-        return error_response(exc)
-
+    return JSONResponse(status_code=501, content={"error": f"Unsupported jolokia request for Artemis: {body}"})
 
 # ---------------------------------------------------------------------------
 # Send message - Artemis' management API cannot produce messages, so this
@@ -654,10 +731,10 @@ async def jolmessage(request: Request, target, type, Origin, ID):
     body = await request.body()
     auth = request.headers.get("authorization")
     username, password = decode_basic_auth(auth)
-    sess = get_session(request)
 
     try:
-        ensure_destination(sess, target, type)
+        with jolokia_session(request) as sess:
+            ensure_destination(sess, target, type)
         stomp_send(ARTEMIS_HOST, ARTEMIS_STOMP_PORT, target, body.decode("utf-8"), username, password)
     except Exception as exc:
         return error_response(exc)

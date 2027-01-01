@@ -1,0 +1,65 @@
+name: Build Artemis Docker Container
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Docker image tag (also published as latest)"
+        required: true
+        default: "latest"
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+
+jobs:
+  build-artemis:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'v')
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          PUSH_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ -n "$PUSH_MESSAGE" ]; then
+            TAG="$PUSH_MESSAGE"
+          else
+            TAG="latest"
+          fi
+          if [ "$TAG" = "latest" ]; then
+            echo "tags=snuids/amqc-artemis:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=snuids/amqc-artemis:${TAG},snuids/amqc-artemis:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push multi-arch Artemis image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: DockerImage/DockerfileArtemis
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha,scope=artemis
+          cache-to: type=gha,mode=max,scope=artemis

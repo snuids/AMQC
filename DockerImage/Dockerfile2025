@@ -62,8 +62,9 @@ RUN curl -LOk --header "Cache-Control: no-cache, no-store, must-revalidate" \
     mv ./AMQC-master/ /opt/static && \
     mv /opt/static/server/ /opt/
 
-# Use the server code from this checkout so local fixes are included.
-COPY server/main.py server/requirements.txt /opt/server/
+# Use the server code from this checkout so local fixes are included. The
+# unified main.py entry point includes both Classic and Artemis backends.
+COPY server/main.py server/mainartemis.py server/common.py server/requirements.txt /opt/server/
 
 RUN pip3 install -r /opt/server/requirements.txt
 

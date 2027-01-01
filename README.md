@@ -16,11 +16,21 @@ This Angular JS web site can be used to monitor remote [ActiveMQ](https://github
 
 It uses the Jolokia API in order to retrieve the broker information and the stomp protocol (Using this stomp library:[stomp-websocket](https://github.com/jmesnil/stomp-websocket)) on a web socket to connect a client to the broker. It should work with a pristine ActiveMQ installation.
 
-# Changes compared with master
-The current `testartemis` branch and working tree add:
+# ActiveMQ Classic and Artemis support
+The server supports both ActiveMQ Classic and Apache ActiveMQ Artemis from a
+single entry point, [server/main.py](server/main.py). The frontend stays
+shared; the backend translates the console's Classic-style management requests
+when the broker is Artemis.
 
-* An optional ActiveMQ Artemis compatibility backend that translates the
-  console's Classic-style management requests.
+Recent changes include:
+
+* A unified server backend with `AMQC_BROKER=auto|classic|artemis`.
+* ActiveMQ Artemis compatibility (broker stats, queues, topics, connections,
+  subscriptions, message browsing and sending).
+* Per-request Jolokia sessions and explicit Basic authentication checks on
+  every `/api/` request for both backends.
+* A dedicated Artemis Docker image (`DockerImage/DockerfileArtemis`) containing
+  Apache ActiveMQ Artemis and AMQC, without ActiveMQ Classic.
 * Improved connection details with **Destinations** and **Properties** tabs,
   longer client IDs, protocol badges, and colored status indicators.
 * Artemis-compatible broker usage, expired-message counts, and browsed-message
@@ -207,35 +217,64 @@ Credentials in URLs may appear in browser history and server logs. Prefer
 entering credentials in the login form, and do not publish credential-bearing
 URLs.
 
-# ActiveMQ Artemis compatibility backend
-[server/mainartemis.py](server/mainartemis.py) is an alternative to the Classic
-backend in [server/main.py](server/main.py). It keeps Classic-style frontend
-routes and translates management calls to Artemis Jolokia at
-`/console/jolokia`. It maps broker statistics, queues, topic addresses,
-connections, subscription operations, and message browsing into the shapes
-expected by the console. Message sending uses STOMP rather than Jolokia.
+# Unified server backend: ActiveMQ Classic and Artemis
+[server/main.py](server/main.py) is the single server entry point for both
+brokers. It exposes the Classic-style routes expected by the frontend and, for
+Artemis, translates management calls to Artemis Jolokia at `/console/jolokia`.
+It maps broker statistics, queues, topic addresses, connections, subscription
+operations, and message browsing into the shapes expected by the console.
+Message sending uses STOMP rather than Jolokia for Artemis.
 
 With the dependencies from [server/requirements.txt](server/requirements.txt)
 installed, run from the `server` directory:
 
 ```bash
-uvicorn mainartemis:app --host 127.0.0.1 --port 8180
+uvicorn main:app --host 127.0.0.1 --port 8180
 ```
 
 Open `http://localhost:8180/AMQC/index.html?brokerip=localhost&brokerport=8180&brokername=localhost`.
-The frontend route uses `brokername=localhost`; the backend's
-`ARTEMIS_BROKER_NAME` selects the actual Artemis broker.
+The frontend route uses `brokername=localhost`; for Artemis the backend's
+`ARTEMIS_BROKER_NAME` selects the actual broker.
+
+`AMQC_BROKER` selects the backend:
+
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Detects the broker on the first authenticated `/api/` request by probing the Classic endpoint, then the Artemis Jolokia endpoint, and caches the result for the process. |
+| `classic` | Always use the ActiveMQ Classic backend. |
+| `artemis` | Always use the ActiveMQ Artemis backend. |
+
+Automatic detection is convenient for a single broker, but set `AMQC_BROKER`
+explicitly when the broker is slow to start, uses non-standard paths, or when
+the detection probe cannot reach the broker. For example, Artemis:
+
+```bash
+AMQC_BROKER=artemis ARTEMIS_HOST=artemis-host ARTEMIS_BROKER_NAME=0.0.0.0 \
+  uvicorn main:app --host 127.0.0.1 --port 8180
+```
+
+`server/mainartemis.py` remains available as an Artemis-only compatibility
+entry point (`uvicorn mainartemis:app`), but the unified `main:app` entry point
+is the recommended one.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
+| `AMQC_BROKER` | `auto` | Backend selection: `auto`, `classic` or `artemis` |
+| `AMQC_PREFIX` | Empty | Backend prefix applied to static-file and API routes |
+| `AMQC_DETECTION_TIMEOUT` | `3` | Timeout in seconds for each broker detection probe |
+| `CLASSIC_JOLOKIA_URL` | `http://localhost:8161` | Base URL of the ActiveMQ Classic web console/Jolokia endpoint |
 | `ARTEMIS_HOST` | `localhost` | Artemis host |
 | `ARTEMIS_HTTP_PORT` | `8161` | Artemis HTTP/Jolokia port |
 | `ARTEMIS_STOMP_PORT` | `61616` | STOMP port used by backend message sending, not the browser WebSocket port |
 | `ARTEMIS_BROKER_NAME` | `0.0.0.0` | Actual broker name from `broker.xml` |
 | `ARTEMIS_JOLOKIA_PATH` | `/console/jolokia` | Jolokia endpoint path |
-| `AMQC_PREFIX` | Empty | Backend prefix applied to static-file and API routes |
+| `ARTEMIS_JOLOKIA_ORIGIN` | `http://localhost` | Origin/Referer sent to Artemis Jolokia for CORS |
 
-The adapter is experimental and has compatibility limitations:
+Both backends require a valid `Authorization: Basic ...` header on every
+`/api/` request and open a Jolokia session per request, closed when the
+response is built.
+
+The Artemis adapter is experimental and has compatibility limitations:
 
 * Per-connection producer/consumer counts and slow/blocked flags are not fully
   available from Artemis connection listings.
@@ -244,46 +283,106 @@ The adapter is experimental and has compatibility limitations:
 * Deleting an individual message resolves its Classic JMS ID to an Artemis
   numeric ID by browsing first; non-JMS messages may not match.
 * Backend message sending requires a STOMP-enabled Artemis acceptor.
-* Bulk topic cleanup requires Classic-style active and inactive durable
-  subscriber metadata. The adapter does not currently synthesize those broker
-  fields, so cleanup refuses to proceed when they are absent.
+* Bulk topic cleanup derives Classic-style active/inactive durable subscriber
+  metadata from Artemis durable MULTICAST queues. If that metadata cannot be
+  read, cleanup refuses to proceed (fail closed).
 
 # Regression tests
-The focused tests use Node.js's built-in test runner and mocked broker requests:
+The Python backend tests use mocked broker requests:
 
 ```bash
-node --test tests/message.test.js tests/queues.test.js tests/topics.test.js
+cd server
+python -m pytest ../tests/test_jolokia_session.py ../tests/test_unified_backend.py -v
+```
+
+They cover per-request Jolokia sessions, local authorization enforcement,
+unified backend selection, automatic broker detection, Classic routing and
+Artemis response translation.
+
+The frontend tests use Node.js's built-in test runner:
+
+```bash
+node --test tests/message.test.js tests/queues.test.js tests/topics.test.js tests/purge.test.js
 ```
 
 They cover JSON formatting, cleanup eligibility, confirmation cancellation,
 rechecks, and failure reporting without deleting destinations on a live broker.
 
-## Docker 
-There is a docker (snuids/activemq-amqcmonitoring) image that includes ActiveMQ and AMQC. The image is based on the webcenter/activemq image (https://hub.docker.com/r/webcenter/activemq/). 
+## Docker
+
+### ActiveMQ Classic image
+There is a docker (snuids/activemq-amqcmonitoring) image that includes ActiveMQ and AMQC. The image is based on the webcenter/activemq image (https://hub.docker.com/r/webcenter/activemq/).
 
 More info here: https://hub.docker.com/r/snuids/activemq-amqcmonitoring/
 
- docker run --name AMQC -p 8161:8161 -p 61616:61616 -p 61614:61614 -p 61613:61613 -t snuids/activemq-amqcmonitoring
+```bash
+docker run --name AMQC -p 8161:8161 -p 61616:61616 -p 61614:61614 -p 61613:61613 -t snuids/activemq-amqcmonitoring
+```
 
 5.15.2 ActiveMQ version available on github here: https://hub.docker.com/r/snuids/activemq-amqcmonitoring/
 
-Version> 56.15.2:
+Version > 56.15.2:
 
-
-* Build:
-`docker build -f Dockerfile2025 .`
+* Build (from the repository root):
+  `docker build -f DockerImage/Dockerfile2025 -t amqc615 .`
 * Run:
-`docker run -p 61616:61616 -p 8161:8161 -p 8180:8180 -e ACTIVEMQ_ADMIN_PASSWORD=admin -e ACTIVEMQ_ADMIN_LOGIN=admin amqc615` (Where amqc615 is the id of the image previsouly created)
+  `docker run -p 61616:61616 -p 8161:8161 -p 8180:8180 -e ACTIVEMQ_ADMIN_PASSWORD=admin -e ACTIVEMQ_ADMIN_LOGIN=admin amqc615`
 * Latest:
-`docker run -p 61616:61616 -p 8161:8161 -p 8180:8180 -e ACTIVEMQ_ADMIN_PASSWORD=admin -e ACTIVEMQ_ADMIN_LOGIN=admin snuids/activemq-amqcmonitoring:v6.1.7`
+  `docker run -p 61616:61616 -p 8161:8161 -p 8180:8180 -e ACTIVEMQ_ADMIN_PASSWORD=admin -e ACTIVEMQ_ADMIN_LOGIN=admin snuids/activemq-amqcmonitoring:v6.1.7`
   Console: http://localhost:8180/AMQC/index.html?brokerip=localhost&brokerport=8180&brokername=localhost&login=admin&password=admin
 
 * Locally in the console use localhost as IP and 8180 as port url: http://localhost:8180/AMQC/index.html
 
-Prebuild image:
+Prebuilt image:
 
 * snuids/activemq-amqcmonitoring:v6.1.7
-https://hub.docker.com/repository/docker/snuids/activemq-amqcmonitoring/general
+  https://hub.docker.com/repository/docker/snuids/activemq-amqcmonitoring/general
 
+### Artemis image (without ActiveMQ Classic)
+`DockerImage/DockerfileArtemis` builds an image containing Apache ActiveMQ
+Artemis (2.44.0 by default), the AMQC unified backend configured with
+`AMQC_BROKER=artemis`, and the frontend static files. It does not install or
+start ActiveMQ Classic.
+
+Build from the repository root:
+
+```bash
+docker build -f DockerImage/DockerfileArtemis -t amqc-artemis .
+```
+
+Prebuilt image: `snuids/amqc-artemis:latest` (and version tags), published by
+`.github/workflows/build-artemis-container.yml`.
+
+Run:
+
+```bash
+docker run --name AMQC-Artemis \
+  -p 8180:8180 -p 8161:8161 \
+  -p 61616:61616 -p 61613:61613 -p 61614:61614 \
+  -e ARTEMIS_ADMIN_LOGIN=admin \
+  -e ARTEMIS_ADMIN_PASSWORD=admin \
+  amqc-artemis
+```
+
+Open:
+`http://localhost:8180/AMQC/index.html?brokerip=localhost&brokerport=8180&brokername=localhost&login=admin&password=admin`
+
+The image exposes:
+
+* `8180` — AMQC HTTP server/UI (unified backend in Artemis mode)
+* `8161` — Artemis web console and Jolokia (`/console/jolokia`)
+* `61616` — Artemis main acceptor (CORE, AMQP, STOMP, HornetQ, MQTT, OpenWire)
+* `61613` — dedicated STOMP acceptor
+* `61614` — STOMP over WebSocket acceptor for the AMQC **Stomp Client** panel
+  (use port `61614`, SSL disabled, WebSocket prefix empty)
+* `5672` (AMQP), `5445` (HornetQ/STOMP), `1883` (MQTT)
+
+Artemis credentials are read at container start from `ARTEMIS_ADMIN_LOGIN` and
+`ARTEMIS_ADMIN_PASSWORD` (defaults `admin` / `admin`), with role
+`ARTEMIS_ADMIN_ROLE` (default `amq`). `ARTEMIS_LOG_LEVEL` can override the
+Artemis root log level. The broker name defaults to `0.0.0.0` and can be
+changed at build time with `--build-arg ARTEMIS_BROKER_NAME=<name>`. Broker
+data is stored under `/var/lib/artemis/broker/data` and can be mounted as a
+volume if persistence across container replacement is needed.
 
 Get more examples and fun by following our blog here: [https://pi2s.wordpress.com]

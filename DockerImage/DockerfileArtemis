@@ -1,0 +1,62 @@
+FROM python:3.12.3-alpine
+LABEL maintainer="Arnaud,Jorge"
+
+ARG ARTEMIS_VERSION=2.44.0
+ARG ARTEMIS_BROKER_NAME=0.0.0.0
+
+RUN sed -i '2s/^# *//' /etc/apk/repositories && \
+    apk update && \
+    apk add --no-cache openjdk17 curl
+
+ENV ARTEMIS_VERSION=${ARTEMIS_VERSION} \
+    ARTEMIS_HOME=/opt/artemis \
+    ARTEMIS_INSTANCE=/var/lib/artemis/broker \
+    AMQC_BROKER=artemis \
+    ARTEMIS_HOST=localhost \
+    ARTEMIS_HTTP_PORT=8161 \
+    ARTEMIS_STOMP_PORT=61616 \
+    ARTEMIS_BROKER_NAME=${ARTEMIS_BROKER_NAME} \
+    ARTEMIS_JOLOKIA_PATH=/console/jolokia \
+    ARTEMIS_JOLOKIA_ORIGIN=http://localhost \
+    HOME=/var/lib/artemis
+
+# Install Apache ActiveMQ Artemis (no ActiveMQ Classic in this image) and
+# create the broker instance. The generated instance lives in /var/lib/artemis
+# so persistent broker data can be mounted if needed.
+RUN mkdir -p /var/lib/artemis /opt/static /opt/server && \
+    curl -fsSL "https://dlcdn.apache.org/activemq/activemq-artemis/${ARTEMIS_VERSION}/apache-artemis-${ARTEMIS_VERSION}-bin.tar.gz" \
+      | tar -xz -C /opt && \
+    mv "/opt/apache-artemis-${ARTEMIS_VERSION}" /opt/artemis && \
+    addgroup -S artemis && \
+    adduser -S -H -G artemis -h /var/lib/artemis -s /sbin/nologin artemis
+
+COPY DockerImage/configure-artemis.py /tmp/configure-artemis.py
+RUN /opt/artemis/bin/artemis create \
+        --silent --force --no-autotune \
+        --user admin --password admin \
+        --require-login --relax-jolokia \
+        --host 0.0.0.0 --http-host 0.0.0.0 \
+        --http-port 8161 --default-port 61616 \
+        --name "${ARTEMIS_BROKER_NAME}" \
+        /var/lib/artemis/broker && \
+    python3 /tmp/configure-artemis.py /var/lib/artemis/broker/etc && \
+    rm -f /tmp/configure-artemis.py && \
+    chown -R artemis:artemis /var/lib/artemis /opt/artemis
+
+# Static AMQC frontend from this checkout.
+COPY index.html password-encoder.html /opt/static/
+COPY CSS JS Templates Images Medias libs bower_dep /opt/static/
+
+# Unified AMQC server (Classic + Artemis backends).
+COPY server/main.py server/mainartemis.py server/common.py server/requirements.txt /opt/server/
+COPY DockerImage/start-artemis.sh /usr/local/bin/start-artemis.sh
+
+RUN pip3 install --no-cache-dir -r /opt/server/requirements.txt && \
+    chmod +x /usr/local/bin/start-artemis.sh
+
+WORKDIR /opt/server
+USER artemis
+
+EXPOSE 1883 5445 5672 8161 8180 61613 61614 61616
+
+CMD ["/usr/local/bin/start-artemis.sh"]

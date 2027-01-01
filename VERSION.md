@@ -44,3 +44,4 @@ v1.13 01May2026 Added copy to clipboard button in message viewer with confirmati
 v1.14 29Aug2026 More information for connection and Artemis backend added
 
 v1.15 09Oct2026 Added STOMP WebSocket prefix and URL credential prefilling, HTTPS API selection for port 443, confirmed bulk deletion of unused topics and empty queues without consumers, and JSON body formatting in message details. Updated README with setup and compatibility guidance.
+v1.16 01Jan2027 Added unified Classic/Artemis server entry point with AMQC_BROKER=auto|classic|artemis selection, per-request Jolokia sessions and authorization checks for both backends, a dedicated Artemis Docker image without ActiveMQ Classic, and updated documentation/tests.
