@@ -112,8 +112,10 @@ def broker():
 @pytest.fixture(autouse=True)
 def reset_detection():
     main.app.reset_detection()
+    mainartemis._topic_counter_baselines.clear()
     yield
     main.app.reset_detection()
+    mainartemis._topic_counter_baselines.clear()
 
 
 @pytest.fixture()
@@ -395,6 +397,117 @@ def test_topic_and_queue_counters_are_numeric(artemis, monkeypatch):
     assert queue["BlockedSends"] == 5
     for key in ("QueueSize", "ConsumerCount", "EnqueueCount", "DequeueCount", "ExpiredCount", "BlockedSends"):
         assert isinstance(queue[key], int)
+
+
+def test_artemis_topic_reset_resets_queues_and_address_counter_baseline(artemis, monkeypatch):
+    server, _ = artemis
+    monkeypatch.setenv("AMQC_BROKER", "artemis")
+    server.addresses = [
+        {
+            "name": "topic.reset",
+            "routingTypes": json.dumps(["MULTICAST"]),
+            "queueCount": "1",
+            "routedMessageCount": "10",
+            "unroutedMessageCount": "3",
+        },
+    ]
+    server.queues = [
+        {
+            "name": "sub1", "address": "topic.reset",
+            "routingType": "MULTICAST", "durable": "true",
+            "consumerCount": "0", "messageCount": "5",
+            "messagesAdded": "10", "messagesAcked": "5",
+            "messagesExpired": "1", "messagesKilled": "2",
+        },
+    ]
+    client = TestClient(main.app)
+    headers = {"authorization": "Basic YWRtaW46YWRtaW4="}
+
+    def read_topic():
+        topics = client.get(
+            "/api/jolokia/read/org.apache.activemq:type=Broker,brokerName=localhost,destinationType=Topic,destinationName=*",
+            headers=headers,
+        ).json()["value"]
+        return next(iter(topics.values()))
+
+    before = read_topic()
+    assert before["DequeueCount"] == 10
+    assert before["BlockedSends"] == 3
+    assert before["messagesExpired"] == 1
+
+    response = client.post(
+        "/api/jolokia",
+        headers=headers,
+        json={
+            "type": "exec",
+            "mbean": (
+                "org.apache.activemq:type=Broker,brokerName=localhost,"
+                "destinationType=Topic,destinationName=topic.reset"
+            ),
+            "operation": "resetStatistics",
+        },
+    )
+    assert response.status_code == 200
+
+    reset_calls = [
+        call for call in server.calls
+        if call["payload"] and call["payload"].get("operation", "").startswith("resetMessages")
+    ]
+    assert len(reset_calls) == 4
+    mbean = reset_calls[0]["payload"]["mbean"]
+    assert 'address="topic.reset"' in mbean
+    assert 'queue="sub1"' in mbean
+    assert 'routing-type="multicast"' in mbean
+
+    # Queue counters are reset on the broker while address counters are not.
+    server.queues[0].update(messagesAdded="0", messagesAcked="0", messagesExpired="0", messagesKilled="0")
+    after = read_topic()
+    assert after["DequeueCount"] == 0
+    assert after["BlockedSends"] == 0
+    assert after["messagesExpired"] == 0
+
+    # Messages routed after the reset are counted from the new baseline.
+    server.addresses[0]["routedMessageCount"] = "12"
+    server.addresses[0]["unroutedMessageCount"] = "4"
+    later = read_topic()
+    assert later["DequeueCount"] == 2
+    assert later["BlockedSends"] == 1
+
+
+def test_artemis_queue_reset_uses_real_queue_address_and_routing_type(artemis, monkeypatch):
+    server, _ = artemis
+    monkeypatch.setenv("AMQC_BROKER", "artemis")
+    server.queues = [
+        {
+            "name": "orders-q", "address": "orders-address",
+            "routingType": "ANYCAST", "durable": "true", "consumerCount": "0",
+            "messagesAdded": "4", "messagesAcked": "2",
+        },
+    ]
+    client = TestClient(main.app)
+    headers = {"authorization": "Basic YWRtaW46YWRtaW4="}
+    response = client.post(
+        "/api/jolokia",
+        headers=headers,
+        json={
+            "type": "exec",
+            "mbean": (
+                "org.apache.activemq:type=Broker,brokerName=localhost,"
+                "destinationType=Queue,destinationName=orders-q"
+            ),
+            "operation": "resetStatistics",
+        },
+    )
+    assert response.status_code == 200
+    reset_calls = [
+        call for call in server.calls
+        if call["payload"] and call["payload"].get("operation", "").startswith("resetMessages")
+    ]
+    assert len(reset_calls) == 4
+    mbean = reset_calls[0]["payload"]["mbean"]
+    assert 'address="orders-address"' in mbean
+    assert 'queue="orders-q"' in mbean
+    assert 'routing-type="anycast"' in mbean
 
 
 def test_static_assets_require_revalidation(artemis, monkeypatch):

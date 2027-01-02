@@ -448,6 +448,20 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 						
 			
 			factory.computeOrderedQueueList();
+
+			if(factory.currentQueue)
+			{
+				var currentQueueName=factory.currentQueue.Name;
+				for(var queueKey in factory.queues)
+				{
+					if(factory.queues[queueKey].Name===currentQueueName)
+					{
+						factory.currentQueue=factory.queues[queueKey];
+						break;
+					}
+				}
+			}
+
 			factory.currentlyRefreshing[1] = false; 
 			//console.log(factory.filteredQueues);
 		  }, function errorCallback(response) {
@@ -537,6 +551,20 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 				}
 			}
 			factory.topicSubscribers=subscribers;
+
+			if(factory.currentTopic)
+			{
+				var currentTopicName=factory.currentTopic.Name;
+				for(var topicKey in factory.topics)
+				{
+					if(factory.topics[topicKey].Name===currentTopicName)
+					{
+						factory.currentTopic=factory.topics[topicKey];
+						break;
+					}
+				}
+			}
+
 			factory.currentlyRefreshing[3] = false;
 			
 		  }, function errorCallback(response) {

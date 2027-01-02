@@ -114,6 +114,20 @@ test('refresh keeps subscriber counters until the new details arrive', async () 
 	assert.equal(app.factory.topicSubscribers[0].properties.DispatchedCounter, 12);
 });
 
+test('refresh replaces the selected topic with the refreshed object', async () => {
+	const app = factoryHarness();
+	const stale = {Name: 'orders', DequeueCount: 999};
+	app.factory.currentTopic = stale;
+
+	app.factory.refreshTopics();
+	app.topicRequests[0].resolve({data: {value: topicsSnapshot()}});
+	await flush();
+
+	assert.notEqual(app.factory.currentTopic, stale);
+	assert.equal(app.factory.currentTopic.Name, 'orders');
+	assert.equal(app.factory.currentTopic.DequeueCount, undefined);
+});
+
 test('empty subscriber detail response does not blank existing counters', async () => {
 	const app = factoryHarness();
 

@@ -68,6 +68,11 @@ ARTEMIS_JOLOKIA_ORIGIN = os.getenv("ARTEMIS_JOLOKIA_ORIGIN", "http://localhost")
 
 ARTEMIS_JOLOKIA_URL = f"http://{ARTEMIS_HOST}:{ARTEMIS_HTTP_PORT}{ARTEMIS_JOLOKIA_PATH}"
 
+# Artemis' AddressControl has no reset operation for RoutedMessageCount /
+# UnRoutedMessageCount. Remember the value at the last Reset Stats call for a
+# topic and subtract it so the UI counters actually restart from zero.
+_topic_counter_baselines = {}
+
 app = FastAPI()
 
 # Mount static files - use /opt/static in Docker, ../ locally
@@ -490,6 +495,19 @@ async def req5(request: Request):
                             "objectName": classic_consumer_key("Topic", topic_name, client_id.replace(":", "_"), consumer_id),
                         })
 
+                raw_routed = int(a.get("routedMessageCount", 0) or 0)
+                raw_unrouted = int(a.get("unroutedMessageCount", 0) or 0)
+                baseline = _topic_counter_baselines.get(topic_name)
+                routed_offset = 0
+                unrouted_offset = 0
+                if baseline:
+                    if raw_routed < baseline.get("routed", 0) or raw_unrouted < baseline.get("unrouted", 0):
+                        # The address was recreated; the stored baseline is stale.
+                        _topic_counter_baselines.pop(topic_name, None)
+                    else:
+                        routed_offset = baseline.get("routed", 0)
+                        unrouted_offset = baseline.get("unrouted", 0)
+
                 key = classic_destination_key("Topic", topic_name)
                 value[key] = {
                     **a,
@@ -497,10 +515,10 @@ async def req5(request: Request):
                     "QueueSize": 0,
                     "ConsumerCount": int(a.get("queueCount", 0) or 0),
                     "EnqueueCount": 0,
-                    "DequeueCount": int(a.get("routedMessageCount", 0) or 0),
+                    "DequeueCount": max(0, raw_routed - routed_offset),
                     # Artemis has no "blocked send" flag like Classic; unroutedMessageCount
                     # (messages that had no matching queue to route to) is the closest signal.
-                    "BlockedSends": int(a.get("unroutedMessageCount", 0) or 0),
+                    "BlockedSends": max(0, raw_unrouted - unrouted_offset),
                     "messagesExpired": sum(int(q.get("messagesExpired", 0) or 0) for q in multicast_queues),
                     "Subscriptions": subscriptions,
                 }
@@ -677,10 +695,12 @@ def _jolpost_artemis(sess, body):
             return {"value": True, "status": 200}
 
         if operation == "addTopic":
+            _topic_counter_baselines.pop(arguments[0], None)
             artemis_exec(sess, broker_mbean(), "createAddress", [arguments[0], "MULTICAST"])
             return {"value": True, "status": 200}
 
         if operation == "removeTopic":
+            _topic_counter_baselines.pop(arguments[0], None)
             artemis_exec(sess, broker_mbean(), "deleteAddress(java.lang.String,boolean)", [arguments[0], True])
             return {"value": True, "status": 200}
 
@@ -745,18 +765,55 @@ def _jolpost_artemis(sess, body):
             destination_name = props.get("destinationName")
             destination_type = props.get("destinationType", "Queue")
             routing_type = routing_type_for(destination_type).lower()
+            targets = []
 
             if destination_type.lower() == "topic":
+                # AddressControl exposes no reset op; keep a baseline for the
+                # address counters subtracted by req5().
+                try:
+                    addresses = broker_list(sess, "listAddresses").get("data", [])
+                    for address in addresses:
+                        if address.get("name") == destination_name:
+                            _topic_counter_baselines[destination_name] = {
+                                "routed": int(address.get("routedMessageCount", 0) or 0),
+                                "unrouted": int(address.get("unroutedMessageCount", 0) or 0),
+                            }
+                            break
+                except Exception:
+                    pass
                 try:
                     bound_queues = broker_list(sess, "listQueues", {"field": "address", "operation": "EQUALS", "value": destination_name})
-                    targets = [q.get("name", "") for q in bound_queues.get("data", [])]
+                    for q in bound_queues.get("data", []):
+                        queue_name = q.get("name", "")
+                        if not queue_name:
+                            continue
+                        targets.append((
+                            q.get("address") or destination_name,
+                            queue_name,
+                            (q.get("routingType") or routing_type_for("Topic")).lower(),
+                        ))
                 except Exception:
-                    targets = []
+                    pass
             else:
-                targets = [destination_name]
+                # Resolve the real address/routing type of the queue; some
+                # Artemis queues have an address different from the queue name.
+                try:
+                    all_queues = broker_list(sess, "listQueues").get("data", [])
+                    for q in all_queues:
+                        if q.get("name") == destination_name:
+                            targets.append((
+                                q.get("address") or destination_name,
+                                destination_name,
+                                (q.get("routingType") or routing_type).lower(),
+                            ))
+                            break
+                except Exception:
+                    pass
+                if not targets:
+                    targets.append((destination_name, destination_name, routing_type))
 
-            for queue_name in targets:
-                mbean_q = queue_mbean(destination_name, queue_name, routing_type)
+            for address_name, queue_name, queue_routing in targets:
+                mbean_q = queue_mbean(address_name, queue_name, queue_routing)
                 for reset_op in ("resetMessagesAdded()", "resetMessagesAcknowledged()", "resetMessagesExpired()", "resetMessagesKilled()"):
                     try:
                         artemis_exec(sess, mbean_q, reset_op)
