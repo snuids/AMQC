@@ -395,3 +395,11 @@ def test_topic_and_queue_counters_are_numeric(artemis, monkeypatch):
     assert queue["BlockedSends"] == 5
     for key in ("QueueSize", "ConsumerCount", "EnqueueCount", "DequeueCount", "ExpiredCount", "BlockedSends"):
         assert isinstance(queue[key], int)
+
+
+def test_static_assets_require_revalidation(artemis, monkeypatch):
+    monkeypatch.setenv("AMQC_BROKER", "classic")
+    client = TestClient(main.app)
+    response = client.get("/AMQC/index.html")
+    assert response.status_code == 200
+    assert response.headers.get("cache-control") == "no-cache"

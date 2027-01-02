@@ -114,6 +114,29 @@ test('refresh keeps subscriber counters until the new details arrive', async () 
 	assert.equal(app.factory.topicSubscribers[0].properties.DispatchedCounter, 12);
 });
 
+test('empty subscriber detail response does not blank existing counters', async () => {
+	const app = factoryHarness();
+
+	app.factory.refreshTopics();
+	app.topicRequests[0].resolve({data: {value: topicsSnapshot()}});
+	await flush();
+	app.detailRequests[0].resolve({
+		data: {value: {EnqueueCounter: 20, DequeueCounter: 19, DispatchedCounter: 20}}
+	});
+	await flush();
+	assert.equal(app.factory.topicSubscribers[0].properties.EnqueueCounter, 20);
+
+	app.factory.refreshTopics();
+	app.topicRequests[1].resolve({data: {value: topicsSnapshot()}});
+	await flush();
+	app.detailRequests[1].resolve({data: {value: {}}});
+	await flush();
+
+	assert.equal(app.factory.topicSubscribers[0].properties.EnqueueCounter, 20);
+	assert.equal(app.factory.topicSubscribers[0].properties.DequeueCounter, 19);
+	assert.equal(app.factory.topicSubscribers[0].properties.DispatchedCounter, 20);
+});
+
 test('refresh updates connection state and drops subscribers that disappeared', async () => {
 	const app = factoryHarness();
 

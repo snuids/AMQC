@@ -43,6 +43,23 @@ def install_auth_guard(app, prefix=PREFIX):
     return app
 
 
+def install_static_cache_control(app, prefix=PREFIX):
+    """Force browsers to revalidate the UI assets on every load.
+
+    Static files keep the same URL across releases; without Cache-Control a
+    browser can keep running an older JavaScript bundle after an upgrade.
+    """
+
+    @app.middleware("http")
+    async def revalidate_static_assets(request, call_next):
+        response = await call_next(request)
+        if not request.url.path.startswith(f"{prefix}/api/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    return app
+
+
 @contextmanager
 def jolokia_session(req, origin):
     """Open a session scoped to a single request, closed when it ends.

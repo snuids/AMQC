@@ -34,6 +34,7 @@ JOLOKIA_ORIGIN = "http://localhost:8161"
 
 basic_authorization = common.basic_authorization
 common.install_auth_guard(classic_app, PREFIX)
+common.install_static_cache_control(classic_app, PREFIX)
 
 
 @contextmanager

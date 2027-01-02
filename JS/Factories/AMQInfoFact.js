@@ -512,7 +512,7 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 
 					obj.ConsumerID=consuid;
 					obj.Connected=factory.activeConnections[obj.ClientID]!=undefined;
-					obj.subscriberKey=[obj.DestinationType,obj.DestinationName,obj.ClientID,obj.OriginalConsumerID].join('\u0000');
+					obj.subscriberKey=JSON.stringify([obj.DestinationType,obj.DestinationName,obj.ClientID,obj.OriginalConsumerID]);
 
 					var existing=previousByKey[obj.subscriberKey];
 					if(existing)
@@ -568,7 +568,12 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 				if(keys.length===1 && value[keys[0]] && typeof value[keys[0]]==='object')
 					value=value[keys[0]];
 			}
-			obj.properties=value;
+			// Keep the previous counters if the broker returned no statistics
+			// (transient empty/not-found response) instead of blanking the row.
+			var hasCounters=(value && typeof value==='object' && value.EnqueueCounter!==undefined);
+			var hadCounters=(obj.properties && typeof obj.properties==='object' && obj.properties.EnqueueCounter!==undefined);
+			if(hasCounters || !hadCounters)
+				obj.properties=value;
 			
 			if(isTester)
 			{

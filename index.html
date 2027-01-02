@@ -22,7 +22,7 @@
 
 
         <script src="JS/AMQApp.js"></script>
-        <script src="JS/Factories/AMQInfoFact.js"></script>
+        <script src="JS/Factories/AMQInfoFact.js?v=1.20"></script>
         <script src="JS/Factories/AMQClientFact.js"></script>
         <script src="JS/Factories/Base64Fact.js"></script>
         <script src="JS/Factories/httpRequestInterceptorFact.js"></script>
@@ -90,7 +90,7 @@
 	                </div>
 	            </div>
             	<div id="version">
-				v1.19 Jan 2027 ({{amqInfo.brokerip}}) [{{amqInfo.updates}}]
+				v1.20 Jan 2027 ({{amqInfo.brokerip}}) [{{amqInfo.updates}}]
 					<div ng-show="amqInfo.connecting" class="connection_square connection_square_{{refresh}}" ng-repeat="refresh in amqInfo.currentlyRefreshing track by $index"></div>					
 					<img ng-show="amqInfo.connecting" src="./Images/ajax-loader.gif" ></div>				
           	</div>

@@ -75,6 +75,7 @@ static_dir = "/opt/static" if os.path.exists("/opt/static") else "../"
 app.mount(f"{PREFIX}/AMQC", StaticFiles(directory=static_dir), name="static")
 
 common.install_auth_guard(app, PREFIX)
+common.install_static_cache_control(app, PREFIX)
 
 
 @contextmanager
