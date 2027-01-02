@@ -76,6 +76,17 @@ app.controller('SubscribersCtrl', ['$scope', '$confirm', 'amqInfoFactory',
 		return true;
 	};
 	
+	$scope.hasPendingMessages = function(element) {
+		if(!element || !element.Durable || !element.properties)
+			return false;
+		var pending=element.properties.MessageCount;
+		if(pending !== undefined && pending !== null && Number(pending) > 0)
+			return true;
+		var added=element.properties.EnqueueCounter;
+		var acked=element.properties.DequeueCounter;
+		return added !== undefined && acked !== undefined && Number(added) > Number(acked);
+	};
+
 	$scope.selectedCls = function(column) {
 	        return column == $scope.sort.column && 'sort-' + $scope.sort.descending;
 	    };

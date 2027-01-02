@@ -49,3 +49,4 @@ v1.17 02Jan2027 Fixed Artemis Docker image static asset layout so the UI JavaScr
 v1.18 02Jan2027 Added Artemis durable-subscriber statistics in the Subscribers tab (Pending/Added/Acked/Delivered) sourced from durable queue metrics, with Artemis-specific column labels while keeping Classic labels unchanged.
 v1.19 02Jan2027 Fixed subscriber message counters disappearing during refresh by preserving existing subscriber entries and their statistics until updated details arrive.
 v1.20 02Jan2027 Hardened subscriber counter preservation (ignore transient empty responses), cache-busted AMQInfoFact.js, and added no-cache revalidation headers for static UI assets so upgrades cannot stay hidden behind a stale browser cache.
+v1.21 02Jan2027 Highlight durable subscribers with pending/unconsumed messages in red in the Subscribers table.

@@ -16,7 +16,7 @@
 					{{th}}
 				</th>
 			</tr>
-			<tr ng-repeat="ent in amqInfo.topicSubscribers | filter:filterField[currentTab.id] | orderBy:sort.column:sort.descending | filter: filterFunction">
+			<tr ng-repeat="ent in amqInfo.topicSubscribers | filter:filterField[currentTab.id] | orderBy:sort.column:sort.descending | filter: filterFunction" ng-class="{'subscriber-pending': hasPendingMessages(ent)}">
 				<td title="{{ent.DestinationName}}">
 					<a href="#" ng-click="showDestination(ent)">
 					{{ent.DestinationName | limitTo:20}}
