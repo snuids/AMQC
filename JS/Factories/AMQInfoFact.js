@@ -475,8 +475,19 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 		    factory.topics=response.data.value;
 
 			factory.filteredTopics=[];
-			factory.topicSubscribers=[];
 
+			// Reuse existing subscriber objects so their counters (fetched
+			// asynchronously by getSubscriberDetails) survive a refresh instead
+			// of disappearing until the new detail responses arrive.
+			var previousSubscribers=factory.topicSubscribers || [];
+			var previousByKey={};
+			for ( var p=0 ; p<previousSubscribers.length ; p++ )
+			{
+				if(previousSubscribers[p] && previousSubscribers[p].subscriberKey)
+					previousByKey[previousSubscribers[p].subscriberKey]=previousSubscribers[p];
+			}
+
+			var subscribers=[];
 			for ( var property in factory.topics ) 
 			{
 				factory.filteredTopics.push(factory.topics[property]);
@@ -501,15 +512,31 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 
 					obj.ConsumerID=consuid;
 					obj.Connected=factory.activeConnections[obj.ClientID]!=undefined;
+					obj.subscriberKey=[obj.DestinationType,obj.DestinationName,obj.ClientID,obj.OriginalConsumerID].join('\u0000');
+
+					var existing=previousByKey[obj.subscriberKey];
+					if(existing)
+					{
+						existing.DestinationName=obj.DestinationName;
+						existing.DestinationType=obj.DestinationType;
+						existing.ClientID=obj.ClientID;
+						existing.OriginalConsumerID=obj.OriginalConsumerID;
+						existing.ConsumerID=obj.ConsumerID;
+						existing.Durable=obj.Durable;
+						existing.Connected=obj.Connected;
+						obj=existing;
+					}
+
 					if(obj.Durable)
 					{
 						factory.getSubscriberDetails(obj);
 					}
 
 									
-					factory.topicSubscribers.push(obj);
+					subscribers.push(obj);
 				}
 			}
+			factory.topicSubscribers=subscribers;
 			factory.currentlyRefreshing[3] = false;
 			
 		  }, function errorCallback(response) {
