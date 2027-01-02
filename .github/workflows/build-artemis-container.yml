@@ -16,7 +16,7 @@ on:
 jobs:
   build-artemis:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'v')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'v')
 
     steps:
       - name: Checkout code
@@ -42,10 +42,15 @@ jobs:
         run: |
           if [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
-          elif [ -n "$PUSH_MESSAGE" ]; then
-            TAG="$PUSH_MESSAGE"
           else
+            TAG="$(printf '%s\n' "$PUSH_MESSAGE" | head -n1 | tr -d '\r')"
+          fi
+          if [ -z "$TAG" ]; then
             TAG="latest"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'; then
+            echo "::error::Invalid Docker image tag '$TAG' (expected a single token such as v1.19)"
+            exit 1
           fi
           if [ "$TAG" = "latest" ]; then
             echo "tags=snuids/amqc-artemis:latest" >> "$GITHUB_OUTPUT"

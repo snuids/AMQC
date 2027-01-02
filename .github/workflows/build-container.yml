@@ -4,16 +4,19 @@ on:
   push:
     branches:
       - master
-    # This regex checks for version numbers in the commit message
     paths-ignore:
       - '**.md'
-    # Example versioning pattern: v1.0.0
-    # Adjust the regex as needed for your versioning scheme
-    if: contains(github.event.head_commit.message, 'v')
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Docker image tag (for example v6.3.4a)"
+        required: true
+        default: "latest"
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'v')
 
     steps:
       - name: Checkout code
@@ -31,6 +34,24 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      - name: Compute image tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          PUSH_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(printf '%s\n' "$PUSH_MESSAGE" | head -n1 | tr -d '\r')"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'; then
+            echo "::error::Invalid Docker image tag '$TAG' (expected a single token such as v6.3.4a)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Using image tag: $TAG"
+
       - name: Build and push multi-arch Docker image
         uses: docker/build-push-action@v5
         with:
@@ -38,6 +59,6 @@ jobs:
           file: DockerImage/Dockerfile2025
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: snuids/activemq-amqcmonitoring:${{ github.event.head_commit.message }}
+          tags: snuids/activemq-amqcmonitoring:${{ steps.tag.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
