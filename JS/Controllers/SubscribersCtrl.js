@@ -1,21 +1,48 @@
 app.controller('SubscribersCtrl', ['$scope', '$confirm', 'amqInfoFactory',
 	function ($scope, $confirm, amqInfoFactory) 
 {
-	$scope.head = {
-	        DestinationName: "Topic",
-	        ClientID: "Client ID",
-	        ConsumerID: "Consumer ID",
-	        Selector: "Selector",
+	function buildHead(isArtemis) {
+		if(isArtemis)
+		{
+			return {
+				DestinationName: "Topic",
+				ClientID: "Client ID",
+				ConsumerID: "Consumer ID",
+				Selector: "Selector",
+				Durable: "Durable",
+				Connected: "Connected",
+				MessageCount: "Pending",
+				EnqueueCount: "Added",
+				DequeueCount: "Acked",
+				DispatchCount: "Delivered",
+				Actions: "Action"
+			};
+		}
+		return {
+			DestinationName: "Topic",
+			ClientID: "Client ID",
+			ConsumerID: "Consumer ID",
+			Selector: "Selector",
 			Durable: "Durable",
-	        Connected: "Connected",
+			Connected: "Connected",
 			EnqueueCount: "Enqueue",
-	        DequeueCount: "Dequeue",
-	        DispatchCount: "Dispatch",
+			DequeueCount: "Dequeue",
+			DispatchCount: "Dispatch",
 			Actions: "Action"
-		
-	    };
+		};
+	}
+
+	$scope.head = buildHead(false);
 	
 	$scope.amqInfo=amqInfoFactory;
+	$scope.$watch(function() {
+		return !!(amqInfoFactory.isArtemis && amqInfoFactory.isArtemis());
+	}, function(isArtemis) {
+		$scope.head = buildHead(isArtemis);
+	});
+	$scope.isArtemis = function() {
+		return !!(amqInfoFactory.isArtemis && amqInfoFactory.isArtemis());
+	};
 	$scope.currentSubscriber=null;
 	$scope.durableOnly=true;
 	$scope.notConnectedOnly=false;

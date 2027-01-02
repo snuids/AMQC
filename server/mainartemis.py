@@ -287,6 +287,7 @@ async def req1(request: Request):
     value["TotalEnqueueCount"] = raw.get("TotalMessagesAdded", 0)
     value["TotalDequeueCount"] = raw.get("TotalMessagesAcknowledged", 0)
     value["BrokerVersion"] = raw.get("Version", "")
+    value["BrokerType"] = "Artemis"
     value["TransportConnectors"] = transport_connectors_from_acceptors(raw.get("AcceptorsAsJSON"))
     if durable_active is not None:
         value["DurableTopicSubscribers"] = durable_active
@@ -546,39 +547,118 @@ def _jolpost_artemis(sess, body):
     if req_type == "read" and "endpoint" in props and props["endpoint"] == "Consumer":
         # getSubscriberDetails() / computeConnectionDetails(): consumer(s)
         # for a given clientId, optionally narrowed to one destination.
-        client_id = props.get("clientId", "").replace("_", ":")
+        client_id_prop = props.get("clientId", "")
+        client_id = client_id_prop.replace("_", ":")
         result = broker_list(sess, "listConsumers", {"field": "clientID", "operation": "EQUALS", "value": client_id})
         consumers = result.get("data", [])
+        if not consumers and client_id != client_id_prop:
+            result = broker_list(sess, "listConsumers", {"field": "clientID", "operation": "EQUALS", "value": client_id_prop})
+            consumers = result.get("data", [])
         if not consumers:
             # Non-JMS consumers (STOMP, ...) have no clientID; req4()/
             # _connections_value() fall back to remoteAddress for those,
             # so look consumers up the same way here.
-            result = broker_list(sess, "listConsumers", {"field": "remoteAddress", "operation": "EQUALS", "value": client_id})
+            result = broker_list(sess, "listConsumers", {"field": "remoteAddress", "operation": "EQUALS", "value": client_id_prop})
             consumers = result.get("data", [])
+            if not consumers and client_id != client_id_prop:
+                result = broker_list(sess, "listConsumers", {"field": "remoteAddress", "operation": "EQUALS", "value": client_id})
+                consumers = result.get("data", [])
+
+        destination_type = props.get("destinationType", "*")
         destination_name = props.get("destinationName")
+        consumer_id_prop = props.get("consumerId", "")
         if destination_name and destination_name != "*":
             consumers = [c for c in consumers if c.get("queue") == destination_name or c.get("address") == destination_name]
 
-        value = {}
-        for c in consumers:
-            key = classic_consumer_key(
-                props.get("destinationType", "*"), c.get("address", ""), client_id.replace(":", "_"), str(c.get("id", "")),
-            )
-            value[key] = {
+        all_queues = broker_list(sess, "listQueues").get("data", [])
+        queues_by_name = {q.get("name"): q for q in all_queues if q.get("name")}
+
+        def queue_attributes(queue):
+            return {
+                "DestinationName": queue.get("address") or destination_name or "",
+                "Selector": queue.get("filter") or "",
+                "EnqueueCounter": int(queue.get("messagesAdded", 0) or 0),
+                "DequeueCounter": int(queue.get("messagesAcked", 0) or 0),
+                "DispatchedCounter": int(queue.get("messagesDelivered", 0) or 0),
+                "DiscardedCount": int(queue.get("messagesKilled", 0) or 0),
+                "MessageCount": int(queue.get("messageCount", 0) or 0),
+                "ConsumerCount": int(queue.get("consumerCount", 0) or 0),
+                "Durable": str(queue.get("durable", "")).lower() == "true",
+                "DestinationQueue": str(queue.get("routingType", "")).upper() != "MULTICAST",
+                "SlowConsumer": False,
+            }
+
+        def consumer_attributes(consumer):
+            queue = queues_by_name.get(consumer.get("queue"))
+            if queue:
+                return queue_attributes(queue)
+            return {
                 # For a topic (multicast) consumer, "queue" is the internal
                 # per-subscription queue (a UUID), not the topic name - the
                 # real destination name is always in "address" (for a plain
                 # queue/anycast consumer, "address" equals the queue name).
-                "DestinationName": c.get("address", ""),
-                "Selector": c.get("filter", ""),
-                "EnqueueCounter": c.get("messagesDelivered", 0),
-                "DequeueCounter": c.get("messagesAcknowledged", 0),
-                "DispatchedCounter": c.get("messagesDelivered", 0),
+                "DestinationName": consumer.get("address") or destination_name or "",
+                "Selector": consumer.get("filter") or "",
+                "EnqueueCounter": int(consumer.get("messagesDelivered", 0) or 0),
+                "DequeueCounter": int(consumer.get("messagesAcknowledged", 0) or 0),
+                "DispatchedCounter": int(consumer.get("messagesDelivered", 0) or 0),
                 "DiscardedCount": 0,
-                "Durable": not c.get("browseOnly", True),
-                "DestinationQueue": c.get("queueType", "").upper() != "MULTICAST",
+                "MessageCount": 0,
+                "ConsumerCount": 1,
+                "Durable": str(consumer.get("durable", "")).lower() == "true",
+                "DestinationQueue": str(consumer.get("queueType", "")).upper() != "MULTICAST",
                 "SlowConsumer": False,
             }
+
+        def subtype_name(value):
+            match = re.match(r"Durable\((.*)\)", value or "")
+            return match.group(1) if match else (value or "")
+
+        def find_durable_queue(candidates):
+            normalized_client = client_id_prop.replace(":", "_")
+            restored_client = client_id.replace(":", "_")
+            sub_name = subtype_name(consumer_id_prop)
+            for queue in candidates:
+                qname = queue.get("name", "")
+                if qname in (f"{client_id_prop}.{sub_name}", f"{restored_client}.{sub_name}",
+                             f"{normalized_client}.{sub_name}"):
+                    return queue
+            for queue in candidates:
+                qname = queue.get("name", "")
+                if sub_name and qname.rsplit(".", 1)[-1] == sub_name:
+                    return queue
+            for queue in candidates:
+                qname = queue.get("name", "")
+                if normalized_client and qname.replace(":", "_").startswith(f"{normalized_client}."):
+                    return queue
+            return candidates[0] if len(candidates) == 1 else None
+
+        wildcard = destination_name == "*" or destination_type == "*"
+
+        if not wildcard:
+            queue = None
+            if consumers:
+                queue = queues_by_name.get(consumers[0].get("queue"))
+            if queue is None:
+                candidate_queues = [
+                    q for q in all_queues
+                    if q.get("routingType") == "MULTICAST"
+                    and str(q.get("durable", "")).lower() == "true"
+                    and (not destination_name or q.get("address") == destination_name)
+                ]
+                queue = find_durable_queue(candidate_queues)
+            if queue is not None:
+                return {"value": queue_attributes(queue), "status": 200}
+            if consumers:
+                return {"value": consumer_attributes(consumers[0]), "status": 200}
+            return {"value": {}, "status": 200}
+
+        value = {}
+        for c in consumers:
+            key = classic_consumer_key(
+                destination_type, c.get("address", ""), client_id_prop.replace(":", "_"), str(c.get("id", "")),
+            )
+            value[key] = consumer_attributes(c)
         return {"value": value, "status": 200}
 
     if req_type == "exec":

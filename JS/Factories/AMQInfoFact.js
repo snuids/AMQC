@@ -501,7 +501,7 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 
 					obj.ConsumerID=consuid;
 					obj.Connected=factory.activeConnections[obj.ClientID]!=undefined;
-					if((obj.Durable)&&(!obj.Connected))
+					if(obj.Durable)
 					{
 						factory.getSubscriberDetails(obj);
 					}
@@ -534,7 +534,14 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 		
 		$http.post(postUrl, data, {})
 		.then(function successCallback(response) {
-			obj.properties=response.data.value;
+			var value=response.data.value || {};
+			if(value && typeof value==='object' && value.EnqueueCounter===undefined)
+			{
+				var keys=Object.keys(value);
+				if(keys.length===1 && value[keys[0]] && typeof value[keys[0]]==='object')
+					value=value[keys[0]];
+			}
+			obj.properties=value;
 			
 			if(isTester)
 			{
@@ -549,6 +556,10 @@ app.factory('amqInfoFactory', ['$timeout','$http', '$location', '$interval', '$q
 		    factory.handleApiError(response, 'Reading subscriber details');
 		  });
 
+	}
+
+	factory.isArtemis = function() {
+		return !!(factory.info && String(factory.info.BrokerType || '').toLowerCase() === 'artemis');
 	}
 	
 	/* Connections */

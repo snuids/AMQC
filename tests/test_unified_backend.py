@@ -137,6 +137,7 @@ def test_explicit_artemis_mode_routes_and_translates_requests(artemis, monkeypat
     assert value["TotalEnqueueCount"] == 5
     assert value["TotalDequeueCount"] == 3
     assert value["BrokerVersion"] == "2.40.0"
+    assert value["BrokerType"] == "Artemis"
     assert value["TransportConnectors"] == {"tcp": "tcp://0.0.0.0:61616"}
 
     call = server.calls[-1]
@@ -251,6 +252,92 @@ def test_broker_info_exposes_durable_topic_subscribers(artemis, monkeypatch):
     all_names = " ".join(entry["objectName"] for entry in active + inactive)
     assert "nondurable.topic" not in all_names
     assert "anycast.queue" not in all_names
+
+
+def test_artemis_offline_durable_subscriber_returns_queue_stats(artemis, monkeypatch):
+    server, _ = artemis
+    monkeypatch.setenv("AMQC_BROKER", "artemis")
+    server.queues = [
+        {
+            "name": "client2.sub2", "address": "offline.topic",
+            "routingType": "MULTICAST", "durable": "true",
+            "consumerCount": "0", "filter": "lpc LIKE '0%'",
+            "messagesAdded": "10", "messagesAcked": "7",
+            "messagesDelivered": "8", "messageCount": "3",
+            "messagesKilled": "1",
+        },
+    ]
+    server.consumers = []
+    client = TestClient(main.app)
+    response = client.post(
+        "/api/jolokia",
+        headers={"authorization": "Basic YWRtaW46YWRtaW4="},
+        json={
+            "type": "read",
+            "mbean": (
+                "org.apache.activemq:type=Broker,brokerName=localhost,"
+                "destinationType=Topic,destinationName=offline.topic,"
+                "endpoint=Consumer,clientId=client2,consumerId=Durable(sub2)"
+            ),
+        },
+    )
+    assert response.status_code == 200
+    value = response.json()["value"]
+    assert value["DestinationName"] == "offline.topic"
+    assert value["Selector"] == "lpc LIKE '0%'"
+    assert value["EnqueueCounter"] == 10
+    assert value["DequeueCounter"] == 7
+    assert value["DispatchedCounter"] == 8
+    assert value["MessageCount"] == 3
+    assert value["ConsumerCount"] == 0
+    assert value["DiscardedCount"] == 1
+    assert value["Durable"] is True
+    assert value["DestinationQueue"] is False
+
+
+def test_artemis_active_durable_subscriber_returns_queue_stats(artemis, monkeypatch):
+    server, _ = artemis
+    monkeypatch.setenv("AMQC_BROKER", "artemis")
+    server.queues = [
+        {
+            "name": "client1.sub1", "address": "active.topic",
+            "routingType": "MULTICAST", "durable": "true",
+            "consumerCount": "1", "filter": "flight_number = 'AF345'",
+            "messagesAdded": "5", "messagesAcked": "4",
+            "messagesDelivered": "5", "messageCount": "1",
+            "messagesKilled": "0",
+        },
+    ]
+    server.consumers = [
+        {
+            "id": "42", "clientID": "client1", "queue": "client1.sub1",
+            "address": "active.topic", "messagesDelivered": "5",
+            "messagesAcknowledged": "4",
+        },
+    ]
+    client = TestClient(main.app)
+    response = client.post(
+        "/api/jolokia",
+        headers={"authorization": "Basic YWRtaW46YWRtaW4="},
+        json={
+            "type": "read",
+            "mbean": (
+                "org.apache.activemq:type=Broker,brokerName=localhost,"
+                "destinationType=Topic,destinationName=active.topic,"
+                "endpoint=Consumer,clientId=client1,consumerId=Durable(42)"
+            ),
+        },
+    )
+    assert response.status_code == 200
+    value = response.json()["value"]
+    assert value["DestinationName"] == "active.topic"
+    assert value["Selector"] == "flight_number = 'AF345'"
+    assert value["EnqueueCounter"] == 5
+    assert value["DequeueCounter"] == 4
+    assert value["DispatchedCounter"] == 5
+    assert value["MessageCount"] == 1
+    assert value["ConsumerCount"] == 1
+    assert value["Durable"] is True
 
 
 def test_topic_and_queue_counters_are_numeric(artemis, monkeypatch):

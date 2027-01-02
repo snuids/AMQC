@@ -90,6 +90,14 @@ and WebSocket connections. The detail window separates destination information
 from connection properties. Broker properties and connection status flags use
 colored boolean indicators.
 
+## Subscribers
+The Subscribers tab shows durable subscription statistics. With ActiveMQ
+Classic the columns remain **Enqueue**, **Dequeue** and **Dispatch**. With
+ActiveMQ Artemis the statistics are read from the durable subscription queue
+and the columns are labelled **Pending**, **Added**, **Acked** and **Delivered**
+(`messageCount`, `messagesAdded`, `messagesAcked`, `messagesDelivered`); the
+selector is also read from the durable queue filter.
+
 ## Message body formatting
 Message details in both the queue browser and STOMP client include
 **Format as JSON**, which pretty-prints valid JSON with two-space indentation.

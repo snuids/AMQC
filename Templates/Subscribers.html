@@ -35,6 +35,9 @@
 				</td>
 				<td class="text-center"><span ng-class="{'true' : 'glyphicon-ok', false:'glyphicon-remove'}[ent.Connected]" class="glyphicon glyphicon-ok queue-box-padding"></span>
 				</td>
+				<td class="text-center" ng-if="isArtemis()">
+					{{ent.properties.MessageCount}}
+				</td>
 				<td class="text-center">
 					{{ent.properties.EnqueueCounter}}
 				</td>
