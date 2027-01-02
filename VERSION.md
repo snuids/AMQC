@@ -47,3 +47,4 @@ v1.15 09Oct2026 Added STOMP WebSocket prefix and URL credential prefilling, HTTP
 v1.16 01Jan2027 Added unified Classic/Artemis server entry point with AMQC_BROKER=auto|classic|artemis selection, per-request Jolokia sessions and authorization checks for both backends, a dedicated Artemis Docker image without ActiveMQ Classic, and updated documentation/tests.
 v1.17 02Jan2027 Fixed Artemis Docker image static asset layout so the UI JavaScript, CSS, templates and dependencies load correctly; verified Send and Subscribers tabs.
 v1.18 02Jan2027 Added Artemis durable-subscriber statistics in the Subscribers tab (Pending/Added/Acked/Delivered) sourced from durable queue metrics, with Artemis-specific column labels while keeping Classic labels unchanged.
+v1.19 02Jan2027 Fixed subscriber message counters disappearing during refresh by preserving existing subscriber entries and their statistics until updated details arrive.
